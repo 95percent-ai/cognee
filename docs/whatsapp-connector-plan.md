@@ -6,13 +6,38 @@ could not settle is under "Spike first" and must be answered before the frozen n
 
 ## Status
 
-The owner approved this plan on 2026-11-27 ("the plan is good"). The request was the plan and
-its durable copy, not the implementation: no connector code has been written.
+The owner approved this plan on 2026-11-27 and asked for the implementation to start the same
+day. Work is on branch `feature/whatsapp-connector` (from `dev`; a Linear key still has to go
+into the PR title).
 
-- This file was committed on branch `docs/slack-ingestion-notes`, next to
-  `docs/slack-ingestion-internals.md`. The implementation branch comes from `dev`
-  ("Order of work").
-- Implementation starts only when the owner asks for it, at step 0 of "Order of work".
+| Step | State |
+|---|---|
+| 0. Spike against a live WAHA | **Not done.** Needs a WAHA container and a WhatsApp account to pair, which only the owner can provide |
+| 1. Source, client, fake, unit tests, `whatsapp.md`, SDK example | Done, against the in-memory WAHA only |
+| 2. `_PROVIDERS`, sync, integration tests | Not started |
+| 3. to 6. | Not started |
+
+Step 1 was written before the spike, so the parts the spike decides are kept in one place
+each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
+`_Walker._canonical`, name fields in `_Walker._load_names`. `whatsapp.md` lists what is still
+pending under "Pending verification".
+
+### Changes made while implementing
+
+- **`changed_chats` is back** as a source argument, with a narrower meaning than in the
+  first draft: the stored days of the marked chats are checked against `excluded_messages`
+  before the walk. Without it a revoked message that was the only message of its chat-day
+  would never leave memory, because WAHA deletes the row and the walk then never visits
+  that day. The host marks the chat when it records a revoke or a forget.
+- **A pass is one phase.** A cut run resumes at `position` and does not read the newest
+  messages first; they are read by the next pass. Reading "newer first, then resume" could
+  yield one row twice in a load.
+- **The position is a day boundary while a run reads**, and the cursor itself after a clean
+  cut, so an outage during the final flush re-reads the open day.
+- **Every complete pass makes two extra message requests** at its end (the page that only
+  repeats its last second, and the empty page below it), because a short page does not mean
+  the end.
+- **The example does not prune** the local cognee data before it syncs.
 
 ## Context
 

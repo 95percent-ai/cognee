@@ -1,0 +1,741 @@
+"""``whatsapp_source``: rendering, the full pass, merging with what is stored, forgetting,
+cuts and resume.
+
+The walker is driven with a plain dict for its state and ``FakeStaging`` for its table; the
+dlt behaviour (merge, hard delete, the source reading its own table, state kept across runs)
+goes through a real ``dlt.pipeline`` on SQLite in ``tmp_path``.
+"""
+
+import copy
+import json
+
+import pytest
+
+from cognee.tasks.ingestion import dlt_utils
+from cognee.tasks.ingestion.connectors import whatsapp as whatsapp_module
+from cognee.tasks.ingestion.connectors.whatsapp import (
+    ASSISTANT_MARKER,
+    CONTACTS_ROUTE,
+    GROUPS_ROUTE,
+    LIDS_ROUTE,
+    MESSAGES_ROUTE,
+    SESSION_ROUTE,
+    WahaAPIError,
+    WahaAuthError,
+    WahaSessionError,
+    WahaUnavailableError,
+    WhatsAppSourceError,
+    _iter_rows,
+    message_key,
+    normalize_jid,
+    whatsapp_source,
+)
+from cognee.tasks.ingestion.dlt_utils import DOCUMENT_COLUMN_HINTS
+from cognee.tests.unit.tasks.connectors.fake_waha import (
+    ACCOUNT,
+    ANA,
+    BEN,
+    OWNER,
+    SESSION,
+    TEAM,
+    FakeStaging,
+    FakeWaha,
+)
+
+TABLE = "whatsapp_test"
+# 2026-11-05 10:00:00 UTC, and the days and minutes around it
+T0 = 1793872800
+DAY = 86_400
+
+
+def at(day: int, minute: int = 0) -> int:
+    return T0 + day * DAY + minute * 60
+
+
+def day_id(chat: str, day: int) -> str:
+    return f"{chat}:day:2026-11-{5 + day:02d}"
+
+
+@pytest.fixture(autouse=True)
+def no_active_pipeline():
+    """Iterating a resource outside a run uses the active pipeline's state, so a pipeline
+    left active by an earlier test cannot leak its position in."""
+    from dlt.common.configuration.container import Container
+    from dlt.common.pipeline import PipelineContext
+
+    Container()[PipelineContext].deactivate()
+    yield
+    Container()[PipelineContext].deactivate()
+
+
+def _account(**kwargs) -> FakeWaha:
+    """A direct chat with Ana and a group, over two days."""
+    fake = FakeWaha(**kwargs)
+    fake.add_contact(ANA, name="Ana Lee", pushname="ana")
+    fake.add_contact(BEN, pushname="ben")
+    fake.add_group(TEAM, "Launch team")
+    asked = fake.send(ANA, "A1", at(0, 1), "Where is the launch checklist?")
+    fake.send(
+        ANA,
+        "A2",
+        at(0, 2),
+        "In the drive folder.",
+        from_me=True,
+        replyTo={"id": "A1", "participant": ANA, "body": fake.messages[asked]["body"]},
+    )
+    fake.send(
+        TEAM,
+        "G1",
+        at(0, 3),
+        "Deploy is done.",
+        sender=BEN,
+        hasMedia=True,
+        media={"url": None, "filename": "deploy.log", "mimetype": "text/plain"},
+    )
+    fake.send(TEAM, "G2", at(1), "Thanks!", sender=ANA)
+    return fake
+
+
+def _stats() -> dict[str, int]:
+    """The counters the resource starts every run with."""
+    return {"scanned": 0, "emitted": 0, "skipped": 0, "deleted": 0, "failed": 0, "requests": 0}
+
+
+def run(fake, state, staging, **kwargs):
+    """One run, loaded into ``staging`` as dlt would; the rows and the stats."""
+    stats = _stats()
+    rows = list(_iter_rows(fake, SESSION, ACCOUNT, state, stats, staging, **kwargs))
+    staging.load(rows)
+    return rows, stats
+
+
+def synced(fake=None, **kwargs):
+    """An account after its first run."""
+    fake = fake or _account()
+    state, staging = {}, FakeStaging()
+    run(fake, state, staging, **kwargs)
+    return fake, state, staging
+
+
+# --- rendering ---
+
+
+def test_first_pass_renders_one_document_per_chat_and_day():
+    fake, state, staging = _account(), {}, FakeStaging()
+    rows, stats = run(fake, state, staging)
+
+    by_id = {row["id"]: row for row in rows}
+    assert list(by_id) == [day_id(TEAM, 1), day_id(TEAM, 0), day_id(ANA, 0)]
+    direct = by_id[day_id(ANA, 0)]
+    assert direct["title"] == "Where is the launch checklist? — Ana Lee, 2026-11-05"
+    assert direct["content"] == (
+        "[2026-11-05 10:01 UTC] Ana Lee: Where is the launch checklist?\n\n"
+        f"[2026-11-05 10:02 UTC] {OWNER}: In the drive folder.\n"
+        'In reply to Ana Lee: "Where is the launch checklist?"'
+    )
+    assert direct["url"] is None and direct["_deleted"] is False
+    assert direct[dlt_utils.NODE_SET_COLUMN] == [f"whatsapp:chat:{ANA}", "whatsapp:direct"]
+    assert direct[dlt_utils.STRUCTURE_COLUMN] == {
+        "ancestors": [{"kind": "whatsapp_chat", "id": ANA, "name": "Ana Lee"}]
+    }
+    group = by_id[day_id(TEAM, 0)]
+    assert group["content"] == "[2026-11-05 10:03 UTC] ben: Deploy is done.\nAttached: deploy.log"
+    assert group[dlt_utils.NODE_SET_COLUMN] == [f"whatsapp:chat:{TEAM}", "whatsapp:group"]
+    assert group[dlt_utils.STRUCTURE_COLUMN]["ancestors"][0]["name"] == "Launch team"
+    assert stats == {
+        "scanned": 4,
+        "emitted": 3,
+        "skipped": 0,
+        "deleted": 0,
+        "failed": 0,
+        # the session; the page of messages, the page that only repeats its last second,
+        # the empty page below it; contacts, groups
+        "requests": 6,
+    }
+    assert state == {"v": 1, "session": SESSION}
+
+
+def test_the_messages_column_holds_facts_and_no_names():
+    _, _, staging = synced()
+    assert json.loads(staging.stored[day_id(ANA, 0)]) == [
+        {
+            "id": "A1",
+            "ts": at(0, 1),
+            "from": ANA,
+            "me": False,
+            "text": "Where is the launch checklist?",
+        },
+        {
+            "id": "A2",
+            "ts": at(0, 2),
+            "from": ACCOUNT,
+            "me": True,
+            "text": "In the drive folder.",
+            "reply": {"id": "A1", "from": ANA, "text": "Where is the launch checklist?"},
+        },
+    ]
+
+
+def test_media_is_named_by_file_or_kind_and_never_downloaded():
+    fake = FakeWaha()
+    fake.send(ANA, "P1", at(0), "", hasMedia=True, media={"mimetype": "image/jpeg"})
+    fake.send(ANA, "P2", at(0, 1), "", hasMedia=True)
+    _, _, staging = synced(fake)
+    assert staging.content[day_id(ANA, 0)] == (
+        "[2026-11-05 10:00 UTC] +12025550101:\nAttached: image\n\n"
+        "[2026-11-05 10:01 UTC] +12025550101:\nAttached: attachment"
+    )
+    # The fake refuses a message read that asks for media.
+    assert all(call["downloadMedia"] == "false" for call in fake.requests(MESSAGES_ROUTE))
+
+
+def test_an_unknown_author_is_rendered_by_number_and_a_long_title_is_cut():
+    fake = FakeWaha()
+    fake.send(ANA, "A1", at(0), "one two three four five six seven eight nine ten eleven")
+    rows, _ = run(fake, {}, FakeStaging())
+    assert rows[0]["title"] == (
+        "one two three four five six seven eight nine ten… — +12025550101, 2026-11-05"
+    )
+    assert rows[0][dlt_utils.STRUCTURE_COLUMN]["ancestors"][0]["name"] == "+12025550101"
+
+
+def test_gows_group_names_are_read_from_its_own_shape():
+    fake = _account(engine="GOWS")
+    rows, _ = run(fake, {}, FakeStaging())
+    group = next(row for row in rows if row["id"] == day_id(TEAM, 0))
+    assert group[dlt_utils.STRUCTURE_COLUMN]["ancestors"][0]["name"] == "Launch team"
+
+
+def test_commands_and_the_assistants_own_messages_are_not_content():
+    fake = FakeWaha()
+    fake.send(ANA, "A1", at(0, 1), "@cognee what did we decide?")
+    fake.send(ANA, "A2", at(0, 2), "@Cognee remember the launch is on Friday", from_me=True)
+    fake.send(ANA, "A3", at(0, 3), f"{ASSISTANT_MARKER}\nThe launch is on Friday.", from_me=True)
+    # Not a command, and the marker counts only as the first line of the account's message.
+    fake.send(ANA, "A4", at(0, 4), "@cogneesomething else")
+    fake.send(ANA, "A5", at(0, 5), f"{ASSISTANT_MARKER}\nquoted by someone else")
+    _, _, staging = synced(fake)
+    assert [m["id"] for m in json.loads(staging.stored[day_id(ANA, 0)])] == ["A4", "A5"]
+
+
+def test_status_channels_and_broadcast_lists_are_never_synced():
+    fake = FakeWaha()
+    fake.send("status@broadcast", "S1", at(0), "a status")
+    fake.send("120363000000000009@newsletter", "N1", at(0), "a channel post")
+    fake.send("1234567890@broadcast", "B1", at(0), "a broadcast")
+    rows, stats = run(fake, {}, FakeStaging())
+    assert rows == [] and stats["scanned"] == 3
+
+
+def test_a_message_with_nothing_to_say_is_left_out():
+    fake = FakeWaha()
+    fake.send(ANA, "A1", at(0), "   ")
+    assert run(fake, {}, FakeStaging())[0] == []
+
+
+# --- ids ---
+
+
+def test_ids_are_normalised():
+    assert normalize_jid("12025550101:7@s.whatsapp.net") == ANA
+    assert normalize_jid(ANA) == ANA
+    assert normalize_jid("no-server") == "" and normalize_jid(None) == ""
+    assert message_key(f"false_{ANA}_ABC") == "ABC"
+    assert message_key(f"false_{TEAM}_ABC_{BEN}") == "ABC"
+    assert message_key("ABC") == "ABC" and message_key(None) == ""
+
+
+def test_a_lid_is_resolved_to_the_phone_number_when_waha_knows_it():
+    fake = FakeWaha()
+    fake.add_contact(ANA, name="Ana Lee")
+    fake.add_lid("777@lid", ANA)
+    fake.send("777@lid", "A1", at(0), "from a lid chat")
+    fake.send(TEAM, "G1", at(0, 1), "from a lid member", sender="777@lid")
+    fake.send("888@lid", "U1", at(0, 2), "nobody knows this number")
+    _, _, staging = synced(fake)
+    assert set(staging.stored) == {day_id(ANA, 0), day_id(TEAM, 0), day_id("888@lid", 0)}
+    assert staging.content[day_id(TEAM, 0)] == "[2026-11-05 10:01 UTC] Ana Lee: from a lid member"
+    assert staging.content[day_id("888@lid", 0)].startswith("[2026-11-05 10:02 UTC] 888@lid:")
+    assert len(fake.requests(LIDS_ROUTE)) == 1
+
+
+def test_an_account_without_lids_never_asks_for_them():
+    fake, _, _ = synced()
+    assert fake.requests(LIDS_ROUTE) == []
+
+
+# --- the pass and the merge ---
+
+
+def test_an_idle_pass_emits_nothing_and_leaves_the_state():
+    fake, state, staging = synced()
+    before = copy.deepcopy(state)
+    fake.calls.clear()
+    rows, stats = run(fake, state, staging)
+    assert rows == [] and state == before
+    assert stats["skipped"] == 3 and stats["emitted"] == 0 and stats["scanned"] == 4
+    # Nothing is rendered, so no name is read.
+    assert fake.requests(CONTACTS_ROUTE) == [] and fake.requests(GROUPS_ROUTE) == []
+
+
+def test_a_new_message_re_renders_its_day_only():
+    fake, state, staging = synced()
+    fake.send(TEAM, "G3", at(1, 5), "See you Monday.", sender=BEN)
+    rows, _ = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [day_id(TEAM, 1)]
+    assert rows[0]["content"] == (
+        "[2026-11-06 10:00 UTC] Ana Lee: Thanks!\n\n[2026-11-06 10:05 UTC] ben: See you Monday."
+    )
+
+
+def test_an_edit_lands_on_the_next_pass():
+    fake, state, staging = synced()
+    fake.edit(f"false_{TEAM}_G2_{ANA}", "Thanks a lot!")
+    rows, _ = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [day_id(TEAM, 1)]
+    assert rows[0]["content"] == "[2026-11-06 10:00 UTC] Ana Lee: Thanks a lot!"
+
+
+def test_a_store_that_lost_messages_deletes_nothing():
+    fake, state, staging = synced()
+    stored = dict(staging.stored)
+    fake.clear_chat(TEAM)  # the chat was cleared on the phone
+    fake.revoke(f"false_{ANA}_A1")  # a revoke nobody reported
+    assert run(fake, state, staging)[0] == []
+    fake.reset_store()  # the session was paired again
+    rows, stats = run(fake, state, staging)
+    assert rows == [] and stats["deleted"] == 0
+    assert staging.stored == stored
+
+
+def test_a_message_read_again_after_a_reset_is_merged_into_its_day():
+    fake, state, staging = synced()
+    fake.reset_store()
+    fake.send(ANA, "A3", at(0, 9), "One more thing.")
+    rows, _ = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [day_id(ANA, 0)]
+    assert [m["id"] for m in json.loads(rows[0]["messages"])] == ["A1", "A2", "A3"]
+
+
+def test_history_that_arrives_late_is_added():
+    fake, state, staging = synced()
+    fake.send(ANA, "A0", at(-3), "An old message WhatsApp delivered late.")
+    rows, _ = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [f"{ANA}:day:2026-11-02"]
+
+
+def test_a_renamed_contact_emits_nothing():
+    fake, state, staging = synced()
+    fake.add_contact(ANA, name="Ana Maria Lee")
+    fake.add_group(TEAM, "Launch crew")
+    assert run(fake, state, staging)[0] == []
+
+
+# --- paging ---
+
+
+def test_every_message_is_read_once_across_pages_that_share_a_second():
+    fake = FakeWaha()
+    for key, minute in (("M1", 6), ("M2", 5), ("M3", 4), ("M4", 4), ("M5", 3)):
+        fake.send(ANA, key, at(0, minute), f"message {key}")
+    state, staging = {}, FakeStaging()
+    rows, stats = run(fake, state, staging, page_size=3)
+    assert stats["scanned"] == 5
+    assert [m["id"] for m in json.loads(rows[0]["messages"])] == ["M5", "M3", "M4", "M2", "M1"]
+    assert [call.get("filter.timestamp.lte") for call in fake.requests(MESSAGES_ROUTE)] == [
+        None,
+        at(0, 4),
+        at(0, 3),
+        at(0, 3) - 1,
+    ]
+
+
+def test_a_short_page_does_not_end_the_pass():
+    fake = FakeWaha()
+    fake.send(ANA, "M1", at(0, 6), "shown")
+    fake.send(ANA, "R1", at(0, 5), "a reaction WAHA drops after paging", hidden=True)
+    fake.send(ANA, "M2", at(0, 4), "shown")
+    fake.send(ANA, "M3", at(0, 3), "shown")
+    rows, _ = run(fake, {}, FakeStaging(), page_size=3)
+    assert [m["id"] for m in json.loads(rows[0]["messages"])] == ["M3", "M2", "M1"]
+
+
+def test_a_full_page_within_one_second_stops_the_run():
+    fake = FakeWaha()
+    fake.send(ANA, "M1", at(0, 5), "newest")
+    for key in ("M2", "M3", "M4"):
+        fake.send(ANA, key, at(0, 4), "same second")
+    with pytest.raises(WahaAPIError) as raised:
+        run(fake, {}, FakeStaging(), page_size=2)
+    assert raised.value.code == "pagination_stalled"
+
+
+def test_a_message_without_an_id_or_a_time_stops_the_run():
+    fake = FakeWaha()
+    fake.send(ANA, "A1", at(0), "fine")
+    fake.messages[f"false_{ANA}_A1"]["timestamp"] = "yesterday"
+    with pytest.raises(WahaAPIError) as raised:
+        run(fake, {}, FakeStaging())
+    assert raised.value.code == "invalid_message"
+
+
+# --- forgetting ---
+
+
+def test_an_excluded_message_leaves_its_day_and_an_empty_day_goes():
+    fake, state, staging = synced()
+    rows, stats = run(fake, state, staging, excluded_messages={ANA: ["A1"]})
+    assert [row["id"] for row in rows] == [day_id(ANA, 0)]
+    assert rows[0]["content"] == f"[2026-11-05 10:02 UTC] {OWNER}: In the drive folder.\n" + (
+        'In reply to Ana Lee: "Where is the launch checklist?"'
+    )
+    rows, stats = run(fake, state, staging, excluded_messages={ANA: ["A1", "A2"]})
+    assert rows == [{"id": day_id(ANA, 0), "_deleted": True}] and stats["deleted"] == 1
+    # It stays out although WAHA still shows it.
+    assert run(fake, state, staging, excluded_messages={ANA: ["A1", "A2"]})[0] == []
+
+
+def test_a_marked_chat_forgets_a_message_waha_no_longer_shows():
+    fake, state, staging = synced()
+    fake.revoke(f"false_{TEAM}_G2_{ANA}")  # the only message of its day: the walk never sees it
+    marked = {TEAM}
+    rows, _ = run(fake, state, staging, excluded_messages={TEAM: ["G2"]}, changed_chats=marked)
+    assert rows == [{"id": day_id(TEAM, 1), "_deleted": True}]
+    assert marked == set()
+
+
+def test_a_day_swept_and_walked_in_one_run_is_yielded_once():
+    fake, state, staging = synced()
+    fake.send(ANA, "A3", at(0, 9), "arrives with the revoke")
+    marked = {ANA}
+    rows, _ = run(fake, state, staging, excluded_messages={ANA: ["A1"]}, changed_chats=marked)
+    assert [row["id"] for row in rows] == [day_id(ANA, 0)]  # FakeStaging refuses a repeat
+    # The next pass merges what the walk left for it.
+    rows, _ = run(fake, state, staging, excluded_messages={ANA: ["A1"]})
+    assert [m["id"] for m in json.loads(rows[0]["messages"])] == ["A2", "A3"]
+
+
+def test_an_excluded_chat_is_removed_and_stays_out_until_it_is_included_again():
+    fake, state, staging = synced()
+    rows, _ = run(fake, state, staging, excluded_chats={TEAM})
+    assert rows == [
+        {"id": day_id(TEAM, 0), "_deleted": True},
+        {"id": day_id(TEAM, 1), "_deleted": True},
+    ]
+    fake.send(TEAM, "G3", at(2), "not synced", sender=BEN)
+    assert run(fake, state, staging, excluded_chats={TEAM})[0] == []
+    rows, _ = run(fake, state, staging)
+    assert {row["id"] for row in rows} == {day_id(TEAM, 0), day_id(TEAM, 1), day_id(TEAM, 2)}
+
+
+def test_a_mark_for_an_excluded_chat_is_done():
+    fake, state, staging = synced()
+    marked = {TEAM}
+    run(fake, state, staging, excluded_chats={TEAM}, changed_chats=marked)
+    assert marked == set()
+
+
+# --- the session ---
+
+
+@pytest.mark.parametrize("status", ["SCAN_QR_CODE", "STOPPED", "FAILED", "STARTING"])
+def test_a_session_that_is_not_working_stops_the_run(status):
+    fake = _account()
+    fake.status = status
+    stats = _stats()
+    with pytest.raises(WahaSessionError) as raised:
+        list(_iter_rows(fake, SESSION, ACCOUNT, {}, stats, FakeStaging()))
+    assert raised.value.code == "session_not_working"
+    assert stats["failed"] == 1 and stats["failed_session"] == 1
+    assert fake.requests(MESSAGES_ROUTE) == []
+
+
+def test_a_session_of_another_account_stops_the_run():
+    fake = _account()
+    fake.me = {"id": "19995550000@c.us", "pushName": "Someone else"}
+    with pytest.raises(WahaSessionError) as raised:
+        run(fake, {}, FakeStaging())
+    assert raised.value.code == "another_account" and "19995550000" not in str(raised.value)
+
+
+def test_a_missing_session_stops_the_run():
+    stats = _stats()
+    with pytest.raises(WahaSessionError) as raised:
+        list(_iter_rows(_account(), "gone", ACCOUNT, {}, stats, FakeStaging()))
+    assert raised.value.code == "session_missing" and stats["failed_session"] == 1
+
+
+@pytest.mark.parametrize("engine", ["WEBJS", "WPP"])
+def test_an_engine_without_a_readable_store_is_refused(engine):
+    with pytest.raises(WhatsAppSourceError, match="NOWEB or GOWS"):
+        run(_account(engine=engine), {}, FakeStaging())
+
+
+def test_another_session_of_the_account_starts_its_pass_at_the_top():
+    fake = _account()
+    state = {"v": 1, "session": "cognee_before", "position": at(-9)}
+    rows, _ = run(fake, state, FakeStaging())
+    assert len(rows) == 3 and state == {"v": 1, "session": SESSION}
+
+
+def test_a_state_of_an_unknown_version_is_refused():
+    with pytest.raises(WhatsAppSourceError, match="unknown version"):
+        run(_account(), {"v": 2}, FakeStaging())
+
+
+# --- cuts and resume ---
+
+
+class Ticks:
+    """A clock that advances one second every time it is read."""
+
+    def __init__(self):
+        self.now = 0
+
+    def __call__(self) -> int:
+        self.now += 1
+        return self.now
+
+
+def _week() -> FakeWaha:
+    """One message a day for a week in one chat."""
+    fake = FakeWaha()
+    fake.add_contact(ANA, name="Ana Lee")
+    for day in range(7):
+        fake.send(ANA, f"D{day}", at(day), f"day {day}")
+    return fake
+
+
+def test_a_spent_budget_cuts_the_run_and_the_next_one_resumes():
+    fake, state, staging = _week(), {}, FakeStaging()
+    # The session, then message pages until the clock passes the budget.
+    _, stats = run(fake, state, staging, page_size=2, clock=Ticks(), max_seconds=4)
+    assert stats["failed"] == 1 and stats["failed_budget"] == 1
+    assert 0 < len(staging.stored) < 7
+    assert isinstance(state["position"], int)
+
+    passes = 1
+    while "position" in state:
+        run(fake, state, staging, page_size=2, clock=Ticks(), max_seconds=4)
+        passes += 1
+        assert passes < 10, "the walk does not move"
+    assert set(staging.stored) == {day_id(ANA, day) for day in range(7)}
+    assert state == {"v": 1, "session": SESSION}
+
+
+def test_a_resumed_pass_reads_from_its_position():
+    fake, state, staging = _week(), {}, FakeStaging()
+    run(fake, state, staging, page_size=2, clock=Ticks(), max_seconds=4)
+    position = state["position"]
+    fake.calls.clear()
+    run(fake, state, staging, page_size=2)
+    assert fake.requests(MESSAGES_ROUTE)[0]["filter.timestamp.lte"] == position
+    assert set(staging.stored) == {day_id(ANA, day) for day in range(7)}
+
+
+def test_an_outage_after_rows_cuts_the_run_and_keeps_what_was_read():
+    fake, state, staging = _week(), {}, FakeStaging()
+    fake.fail(MESSAGES_ROUTE, WahaUnavailableError(MESSAGES_ROUTE, "http_503"), after=2)
+    rows, stats = run(fake, state, staging, page_size=2)
+    assert stats["failed_unavailable"] == 1 and stats["emitted"] == len(rows) > 0
+    assert "position" in state
+
+    fake.heal()
+    run(fake, state, staging, page_size=2)
+    assert set(staging.stored) == {day_id(ANA, day) for day in range(7)}
+    assert "position" not in state
+
+
+def test_an_outage_before_any_row_raises():
+    fake = _week()
+    fake.fail(MESSAGES_ROUTE, WahaUnavailableError(MESSAGES_ROUTE, "http_503"))
+    with pytest.raises(WahaUnavailableError):
+        run(fake, {}, FakeStaging())
+
+
+def test_a_rejected_key_raises_before_rows_and_cuts_after_them():
+    fake = _week()
+    fake.fail(SESSION_ROUTE, WahaAuthError(SESSION_ROUTE, "http_401"))
+    with pytest.raises(WahaAuthError):
+        run(fake, {}, FakeStaging())
+
+    fake.heal()
+    fake.fail(MESSAGES_ROUTE, WahaAuthError(MESSAGES_ROUTE, "http_401"), after=2)
+    _, stats = run(fake, {}, FakeStaging(), page_size=2)
+    assert stats["failed_auth"] == 1
+
+
+def test_a_session_lost_mid_run_cuts_it():
+    fake = _week()
+    fake.fail(MESSAGES_ROUTE, WahaSessionError(MESSAGES_ROUTE, "session_not_working"), after=2)
+    _, stats = run(fake, {}, FakeStaging(), page_size=2)
+    assert stats["failed_session"] == 1 and stats["failed"] == 1
+
+
+def test_the_host_check_runs_before_every_request():
+    fake, checks = _account(), []
+    run(fake, {}, FakeStaging(), check_active=lambda: checks.append(1))
+    assert len(checks) == len(fake.calls) == 6
+
+
+def test_a_revoked_connection_stops_the_run_as_it_is():
+    class Revoked(Exception):
+        pass
+
+    def check():
+        raise Revoked()
+
+    with pytest.raises(Revoked):
+        run(_account(), {}, FakeStaging(), check_active=check)
+
+
+# --- the factory ---
+
+
+def _source(fake, name: str = TABLE, **kwargs):
+    return whatsapp_source(
+        service=fake, session=SESSION, account_id=ACCOUNT, resource_name=name, **kwargs
+    )
+
+
+def test_the_resource_declares_itself_a_document_source():
+    resource = _source(_account())
+    assert getattr(resource, dlt_utils.DOCUMENT_SOURCE_ATTR) == "whatsapp"
+    assert getattr(resource, dlt_utils.PIPELINE_SCOPE_ATTR) == TABLE
+    assert resource.name == TABLE and resource.write_disposition == "merge"
+    assert dlt_utils.document_write_disposition(resource) is None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"session": "has space"},
+        {"session": ""},
+        {"account_id": "not-an-id"},
+        {"account_id": TEAM},
+        {"resource_name": "Has-Dashes"},
+        {"resource_name": ""},
+    ],
+)
+def test_the_factory_refuses_bad_arguments(kwargs):
+    arguments = {
+        "service": FakeWaha(),
+        "session": SESSION,
+        "account_id": ACCOUNT,
+        "resource_name": TABLE,
+        **kwargs,
+    }
+    with pytest.raises(ValueError):
+        whatsapp_source(**arguments)
+
+
+def test_the_factory_needs_a_service_or_a_url_and_a_key():
+    with pytest.raises(ValueError, match="service"):
+        whatsapp_source(session=SESSION, account_id=ACCOUNT, resource_name=TABLE)
+    with pytest.raises(ValueError, match="service"):
+        whatsapp_source(
+            base_url="http://waha:3000", session=SESSION, account_id=ACCOUNT, resource_name=TABLE
+        )
+
+
+def test_an_older_core_is_refused(monkeypatch):
+    monkeypatch.setattr(whatsapp_module.dlt_utils, "DOCUMENT_SYNC_VERSION", 2)
+    with pytest.raises(RuntimeError, match="node sets and structure"):
+        _source(FakeWaha())
+
+
+def test_the_source_outside_a_pipeline_says_what_it_needs():
+    with pytest.raises(WhatsAppSourceError, match="dlt pipeline"):
+        whatsapp_module._Staging(TABLE).rows(["x"])
+
+
+# --- through a real dlt pipeline ---
+
+
+def _pipeline(tmp_path):
+    import dlt
+
+    return dlt.pipeline(
+        pipeline_name="whatsapp_test",
+        destination=dlt.destinations.sqlalchemy(f"sqlite:///{tmp_path / 'w.db'}"),
+        dataset_name="whatsapp",
+        pipelines_dir=str(tmp_path / "pipelines"),
+    )
+
+
+def _run(tmp_path, source) -> dict[str, str]:
+    """Run ``source`` the way ingest_dlt_source does; return the staged ``id -> content``."""
+    pipeline = _pipeline(tmp_path)
+    pipeline.run(source, columns=DOCUMENT_COLUMN_HINTS)
+    query = f'SELECT id, content FROM "{source.name}" ORDER BY id'
+    with pipeline.sql_client() as sql, sql.execute_query(query) as cursor:
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+
+def test_first_sync_resync_new_message_and_forget_through_a_real_pipeline(tmp_path):
+    fake = _account()
+    first = _source(fake)
+    assert list(_run(tmp_path, first)) == [day_id(ANA, 0), day_id(TEAM, 0), day_id(TEAM, 1)]
+    assert first.cognee_sync_stats["emitted"] == 3 and first.cognee_sync_stats["failed"] == 0
+
+    quiet = _source(fake)
+    _run(tmp_path, quiet)
+    assert quiet.cognee_sync_stats["emitted"] == 0 and quiet.cognee_sync_stats["skipped"] == 3
+
+    fake.send(TEAM, "G3", at(1, 5), "See you Monday.", sender=BEN)
+    staged = _run(tmp_path, _source(fake))
+    assert staged[day_id(TEAM, 1)].endswith("ben: See you Monday.")
+
+    # The store loses everything; the marked chat still forgets the excluded message.
+    fake.reset_store()
+    marked = {TEAM}
+    forgetting = _source(fake, excluded_messages={TEAM: ["G1"]}, changed_chats=marked)
+    staged = _run(tmp_path, forgetting)
+    assert list(staged) == [day_id(ANA, 0), day_id(TEAM, 1)] and marked == set()
+    assert forgetting.cognee_sync_stats["deleted"] == 1
+
+    staged = _run(tmp_path, _source(fake, excluded_chats={TEAM}))
+    assert list(staged) == [day_id(ANA, 0)]
+
+
+def test_an_idle_sync_writes_no_new_state(tmp_path):
+    fake = _account()
+    _run(tmp_path, _source(fake))
+    _run(tmp_path, _source(fake))
+    query = 'SELECT version FROM "_dlt_pipeline_state"'
+    with _pipeline(tmp_path).sql_client() as sql, sql.execute_query(query) as cursor:
+        versions = cursor.fetchall()
+    assert len(versions) == 1
+
+
+def test_reserved_columns_and_the_messages_reach_the_destination(tmp_path):
+    _run(tmp_path, _source(_account()))
+    with _pipeline(tmp_path).sql_client() as sql:
+        query = f'SELECT cognee_node_set, cognee_structure, messages, url FROM "{TABLE}"'
+        with sql.execute_query(query + " WHERE id = :id", id=day_id(TEAM, 0)) as cursor:
+            node_set, structure, messages, url = cursor.fetchall()[0]
+    assert json.loads(node_set) == [f"whatsapp:chat:{TEAM}", "whatsapp:group"]
+    assert json.loads(structure) == {
+        "ancestors": [{"kind": "whatsapp_chat", "id": TEAM, "name": "Launch team"}]
+    }
+    assert [m["id"] for m in json.loads(messages)] == ["G1"] and url is None
+
+
+def test_a_chat_id_with_like_wildcards_matches_only_itself(tmp_path):
+    fake = FakeWaha()
+    fake.add_lid("5_5@lid", "")  # never resolved: the chat keeps its id
+    fake.send("5_5@lid", "A1", at(0), "underscore chat")
+    fake.send("5x5@lid", "B1", at(0), "would match the wildcard")
+    _run(tmp_path, _source(fake))
+    staged = _run(tmp_path, _source(fake, excluded_chats={"5_5@lid"}))
+    assert list(staged) == [day_id("5x5@lid", 0)]
+
+
+def test_two_accounts_in_one_dataset_keep_their_own_tables(tmp_path):
+    one, other = _account(), FakeWaha()
+    other.send(ANA, "Z1", at(0), "another account's chat with the same person")
+    _run(tmp_path, _source(one, "whatsapp_one"))
+    staged = _run(tmp_path, _source(other, "whatsapp_other"))
+    assert list(staged) == [day_id(ANA, 0)]
+    assert staged[day_id(ANA, 0)].endswith("another account's chat with the same person")
+    assert len(_run(tmp_path, _source(one, "whatsapp_one"))) == 3
