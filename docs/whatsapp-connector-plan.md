@@ -1,0 +1,450 @@
+# WhatsApp connector for cognee, through WAHA
+
+Handover plan. Written 2026-11-27 from reading cognee `dev` at `6298c9e10` and WAHA `core` at
+`c42f68ab` (version 2026.10.1). Nothing was run against a live WAHA. What reading the code
+could not settle is under "Spike first" and must be answered before the frozen names ship.
+
+## Status
+
+The owner approved this plan on 2026-11-27 ("the plan is good"). The request was the plan and
+its durable copy, not the implementation: no connector code has been written.
+
+- This file was committed on branch `docs/slack-ingestion-notes`, next to
+  `docs/slack-ingestion-internals.md`. The implementation branch comes from `dev`
+  ("Order of work").
+- Implementation starts only when the owner asks for it, at step 0 of "Order of work".
+
+## Context
+
+cognee has a Slack connector with three parts: a dlt source that syncs channel history into
+memory incrementally, a server integration (connect, pick channels, sync, webhooks), and an
+in-chat assistant (`@cognee` questions, remember/forget, ratings, member linking). There is
+no WhatsApp connector. WhatsApp offers no API to a personal account's history; WAHA
+(https://github.com/devlikeapro/waha, cloned at `/home/dev95/waha`) is a self-hosted server
+that logs in as a linked device and exposes the account over REST and webhooks.
+
+Goal: a WhatsApp connector with the same three parts, backed by a WAHA server the operator
+runs.
+
+Decisions the owner made (2026-11-27):
+
+1. **Scope**: full Slack parity in one deliverable (sync, server integration, assistant).
+2. **Chats**: every chat syncs unless excluded, groups and direct chats. Channels
+   (newsletters), status and broadcast lists are never synced.
+3. **Assistant**: the owner can use `@cognee` in any chat; other people only in chats the
+   owner allows and only after linking their own cognee account.
+4. **First sync** starts as soon as pairing completes (no review step first).
+
+Read first:
+
+- `docs/slack-ingestion-internals.md` (branch `docs/slack-ingestion-notes`, commit
+  `dc0d505d2`): how the Slack connector works end to end.
+- `/home/dev95/waha/HOW_WAHA_WORKS.md`: how WAHA works.
+
+## Facts the design rests on
+
+cognee (verified in code):
+
+- No route connects a provider without OAuth. `IntegrationCredential.auth_type` allows
+  `'api_key'` and `credentials.upsert_credential(auth_type=...)` takes it; nothing requires an
+  access token (`slack_member` stores `token_payload={}`). Encrypting needs
+  `INTEGRATION_CREDENTIALS_KEYS`, else `crypto._load_keyring` raises.
+- The registry holds `OAuthIntegration` objects; its four abstract methods (`authorize_url`,
+  `exchange_code`, `parse_installation`, `frontend_base_url`) must exist. No generic route
+  reads `settings_cls`, a client id, or token expiry for every provider.
+  `_start_authorization` turns a `RuntimeError` from `authorize_url` into 503.
+- The generic `POST /api/v1/integrations/{provider}/events` verifies with
+  `webhook_verifier()` over the raw bytes, then runs `handle_webhook` in the background.
+  GitHub and Linear use it and each hand-writes its HMAC check.
+- The newest chat/API-key connectors, Telegram and Granola, are **in-tree only** (source +
+  `.md`, `_PROVIDERS` in `cognee/modules/integrations/ingestion.py`), with no package in
+  `cognee-connectors`. Telegram is one dlt resource for many chats and reads its own staging
+  table (`_staging_reader`) so its dlt state does not grow with the corpus.
+- Every connector except Slack is scheduled by the generic sync-policy scheduler
+  (`scheduled_sync.py`, opt-in with `INTEGRATIONS_SYNC_SCHEDULER_ENABLED`; "without any
+  policy a connection syncs only when asked"). It calls `get_integration(provider).sync_now`
+  for every active credential of an owner.
+- The dlt document path reads the whole staging table back on every sync and hashes every
+  column except `cognee_structure` into the document id (`_row_content_hash`), so the column
+  set of a source is frozen once released.
+- `SessionManager.add_qa` mints its own qa id; `get_session(user_id, session_id)` lists a
+  session's entries with their `context`.
+
+WAHA (verified in code unless marked):
+
+- The engine is process-wide. Only **NOWEB** (with `config.noweb.store.enabled`) and
+  **GOWS** keep a message store with server-side filtering and accept `chatId=all`; WEBJS and
+  WPP refuse `all` and do not filter reliably.
+- `GET /api/{session}/chats/{chatId|all}/messages`: `limit` (no maximum), `offset`,
+  `sortOrder`, `filter.timestamp.gte` / `.lte` (seconds, inclusive), `downloadMedia`
+  (**defaults to on**). Ordered by timestamp alone (no tie-breaker within a second); rows are
+  filtered after paging, so a page can be shorter than `limit`.
+- **The store is not authoritative.** A new session starts with an empty store and history
+  arrives in chunks afterwards, with old timestamps; clearing a chat on the phone deletes its
+  stored rows (`NowebPersistentStore.onMessageDelete`); a revoked message's row is deleted.
+  Absence from the store therefore never means "deleted in WhatsApp".
+- `WAMessage`: `id` (`<fromMe>_<chat>_<stanza id>[_<participant>]`), `timestamp` (seconds),
+  `from`, `to`, `participant`, `fromMe`, `body`, `hasMedia`, `replyTo`, `_data`. No push name
+  is mapped. `source` (api/app) is set by a per-process hook and is not reliable in history.
+  A sender or chat can be a `@lid` id instead of a phone-number id.
+- Edits, NOWEB: the stored message is replaced in place. GOWS: not determinable here.
+- Events: `message.any`, `message.edited` (`editedMessageId`), `message.revoked`
+  (`revokedMessageId`; no `before` on NOWEB/GOWS, so the day is unknown), `message.reaction`
+  (`reaction.text`, `reaction.messageId`), `session.status`. The envelope carries `session`,
+  the session's `metadata`, and `me` (null before pairing and after logout).
+- Webhooks are per session (`config.webhooks[]`: `url`, `events`, `hmac.key`), signed with
+  `X-Webhook-Hmac` (hex SHA-512 HMAC of the body), delivered from memory with retries, not
+  durable. Changing a session's config restarts it; setting it at creation does not.
+- Session names: `[a-zA-Z0-9_-]`, at most 54 characters. `GET /api/sessions/{session}` gives
+  `status`, `me`, `engine`. QR: `GET /api/{session}/auth/qr`.
+- No rate limiting on read routes. `GET /chats/overview` asks WhatsApp for a profile picture
+  per chat: not used. NOWEB `markOnline` defaults to true (the phone stops notifying).
+- WhatsApp allows several linked devices, so a second session of an account already
+  connected does reach `WORKING`.
+
+## Approach
+
+In-tree only, like Telegram and Granola. No `cognee-connectors` package in this deliverable:
+it would be a second live copy. Slack's transport-independent helpers are **copied**, not
+shared, because changing Slack means changing its two live copies.
+
+### 1. Operator configuration
+
+The WAHA server is the operator's, set in the cognee server's environment and never supplied
+by a user.
+
+| Variable | Purpose |
+|---|---|
+| `WHATSAPP_WAHA_URL` | Base URL of the WAHA server |
+| `WHATSAPP_WAHA_API_KEY` | WAHA admin API key (cognee creates and deletes sessions) |
+| `WHATSAPP_WEBHOOK_URL` | `…/api/v1/integrations/whatsapp/events`, as WAHA reaches it |
+| `WHATSAPP_WEBHOOK_HMAC_KEY` | One secret for every session's webhook signature |
+| `WHATSAPP_FRONTEND_BASE_URL` | Where the pairing page lives |
+
+`WhatsAppSettings` (prefix `WHATSAPP_`; WAHA's own variables are `WHATSAPP_API_KEY`,
+`WHATSAPP_HOOK_*`, so nothing collides). `outbound.py` and `docs/runtime-configuration.md`
+say connectors "only call their providers' fixed hosts": extend both texts to an
+operator-set host.
+
+### 2. The dlt source
+
+`cognee/tasks/ingestion/connectors/whatsapp.py` with `whatsapp.md` beside it (frozen names,
+limits, gaps), shaped after `slack.py`.
+
+```python
+whatsapp_source(*, base_url=None, api_key=None, service=None, session, account_id,
+                resource_name, check_active=None, excluded_chats=None,
+                excluded_messages=None)
+build_whatsapp_service(base_url, api_key) -> WahaClient      # host and SDK build it
+```
+
+- `WahaClient`: synchronous `httpx` (no redirects, the request carries the key), API key in
+  `X-Api-Key`, `dlt_utils.with_retries`, typed errors that name the route and status, never
+  the key, a chat id or a body. Every read sends `downloadMedia=false`.
+- **One resource per account**, as Telegram: `primary_key="id"`,
+  `write_disposition="merge"`, `_deleted` hard-delete column,
+  `cognee_document_source="whatsapp"`, `cognee_pipeline_scope=resource_name`,
+  `cognee_sync_stats`, the `DOCUMENT_SYNC_VERSION >= 3` gate, `dlt_utils.guarded_rows`.
+  Every column declared up front with its type (`url` nullable text), never changed later.
+
+Rows: **one document per chat per UTC day**.
+
+| Column | Value |
+|---|---|
+| `id` | `<chat id>:day:<YYYY-MM-DD>`; chat id normalised (`@c.us` / `@g.us`), a `@lid` chat resolved to its phone-number id |
+| `title` | first ten words — author, day (Slack's `_title` format) |
+| `content` | `[<time> UTC] <author>: <text>` per message, oldest first; `Attached: <kind or file name>`; a reply carries `(replying to <author>: "<first words>")` |
+| `url` | NULL: WhatsApp has no message permalinks |
+| `messages` | JSON text: the day's messages as facts (`id`, `ts`, sender id, text, attachment names, reply reference), no names |
+| `cognee_node_set` | `["whatsapp:chat:<chat id>", "whatsapp:group" \| "whatsapp:direct"]` |
+| `cognee_structure` | `{"ancestors": [{"kind": "whatsapp_chat", "id": …, "name": <chat name>}]}` |
+
+**Memory accumulates; absence never deletes.** Because WAHA's store is not authoritative,
+a day's document is the union of the messages already stored for it (the `messages` column,
+read from the source's own staging table as Telegram's `_staging_reader` does) and the
+messages read now, merged by message id (the newer read wins, which is how an edit lands).
+A row is emitted only when that merged list differs from the stored one, so an idle sync
+emits nothing and a renamed contact re-renders nothing. A message leaves memory only through
+`excluded_messages` (revoked in WhatsApp, or taken out with `@cognee forget`) or because its
+chat is in `excluded_chats`; a day left empty, and every stored day of an excluded chat, is
+a tombstone.
+
+Left out of the text: status, newsletter and broadcast chats; system messages; reactions and
+poll votes; messages that open with `@cognee` and Cognee's own replies (they open with a
+fixed marker line, see 5). Media is named, never downloaded. Authors: the account's own name
+for `fromMe`, else the contact's saved name, else its push name, else `+<phone>`; names come
+from two bulk reads per rendering run (`GET /api/contacts/all`,
+`GET /api/{session}/groups?exclude=participants`; the client normalises the two engines'
+shapes). The chat name is only in the structure.
+
+The walk, **a full pass every run, newest first**:
+
+1. `GET /api/sessions/{session}`: `WORKING` and `me.id == account_id`, else the run stops
+   before any row (`failed_session`).
+2. Read `chats/all/messages` descending, paging by timestamp key (`filter.timestamp.lte` =
+   the oldest timestamp reached, inclusive, de-duplicating by id; a full page within one
+   second is `pagination_stalled`). Group by (chat, UTC day); when the walk has passed a
+   day, merge it with the stored row and emit if changed.
+3. A run that exceeds its wall-clock budget (`MAX_RUN_SECONDS`, the staging-lock bound Slack
+   uses; there is no request budget against a local server) flushes the days it holds
+   (merging makes a partial day safe), keeps `position`, and reports `failed_budget`. The
+   next run reads from the top down to its newest known message first, then resumes at
+   `position`, as Slack's walk does.
+
+State: `{"v": 1, "session": name, "position": ts?}` only. A different `session` (re-paired)
+drops `position`.
+
+Why a full pass: it is the only read that picks up history WhatsApp delivers late with old
+timestamps, and with accumulation it is idempotent. Its cost grows with the store and is
+measured in the spike; if it is too high the trade-off goes back to the owner, no cursor is
+built ahead of that.
+
+Known gaps for `whatsapp.md`: a revoke whose webhook was lost stays in memory; what the
+store never received (history WhatsApp did not sync) is not in memory; an edit reaches memory
+on the next pass (GOWS: see spike).
+
+### 3. Host integration
+
+`cognee/modules/integrations/whatsapp/`, routes in `cognee/api/v1/whatsapp/routers/`, both
+imported and mounted in `cognee/api/client.py`.
+
+**Pairing** (authenticated, `/api/v1/whatsapp`):
+
+- `POST /pairing` fails fast, before creating anything, on: settings or
+  `INTEGRATION_CREDENTIALS_KEYS` unset (503), WAHA unreachable (503), an engine other than
+  NOWEB or GOWS (503 naming the two). Then creates WAHA session `cognee_<32 hex>` with
+  `start: true` and config `webhooks: [{url, events: [session.status, message.any,
+  message.edited, message.revoked, message.reaction], hmac: {key}}]`,
+  `metadata: {"cognee.user_id": …}`, `ignore: {status, channels, broadcast: true}`,
+  `noweb: {store: {enabled: true, fullSync: true}, markOnline: false}`. Returns a signed
+  pairing token (`oauth_flow.make_state(user_id, session_name)`).
+- `GET /pairing?token=` returns `{status, qr}`. **This is the one place pairing completes**:
+  on `WORKING` it deletes the account's previous WAHA session if the same owner is
+  re-pairing, then `credentials.upsert_credential(provider="whatsapp", user_id,
+  provider_account_id=me.id, token_payload={}, auth_type="api_key", account_label=…,
+  provider_metadata={"session": name, "paired_at": now})` (exclusion keys are omitted so they
+  survive the merge), then `on_installed`. `CrossUserConflictError` deletes the new WAHA
+  session and answers 409.
+- `DELETE /pairing?token=` cancels and deletes the WAHA session.
+
+`WhatsAppIntegration(OAuthIntegration)` in `adapter.py`, registered with `use_integration`,
+so the generic routes work (status, connection, sync now, sync policy and pause, progress,
+disconnect with `delete_data`):
+
+- `authorize_url(state)`: the frontend pairing page; `RuntimeError` when settings are unset.
+  `exchange_code` / `parse_installation` raise (the callback then lands on
+  `error_exchange_failed`); `frontend_base_url`.
+- `dataset_name`, `sync_now`, `on_installed` (checks `ingestion.sync_is_paused`, then
+  syncs), `revoke_remote` (log out and delete the WAHA session), `forget_related_data`
+  (remembered copies, answer records), `webhook_verifier`, `handle_webhook`.
+- `resource_selection_key = None`.
+
+`WhatsAppMemberIntegration` registers provider `whatsapp_member` the same way (the scheduler
+looks up an integration for every active credential and logs when there is none).
+
+**Chat exclusion** keeps the owner's "everything unless excluded": `GET
+/api/v1/whatsapp/chats` lists chats (`GET /api/{session}/chats`, names from the bulk lists,
+kind, `excluded`); `PUT` writes `provider_metadata["excluded_chats"]` with
+`credentials.change_provider_metadata`, comparing under the row lock, then
+`ingestion.sync_is_paused` / `request_rerun_if_running` / `spawn_background(sync_now)`, the
+same sequence as the generic `set_integration_resources`. The generic picker is not used
+because its stored list means "only these", which would stop new chats from syncing.
+`GET/PUT /api/v1/whatsapp/settings` holds the command allowlist.
+
+**Sync** (`sync.py`): dataset `ingestion.dataset_name_for_account("whatsapp", "",
+account_id)`; `_PROVIDERS["whatsapp"]` with prefix `whatsapp` and **no service builder**
+(the host builds `WahaClient` from settings, lazy imports); one source per run through
+`ingestion.sync_scopes(scopes=[""])` inside `ingestion.run_sync`; `record_sync_result` and
+a `DEGRADED_REASONS` table for the card. A run cut by its budget that made progress asks
+for one more run at once (`request_rerun_if_running`); one that did not reports
+`failed_stalled` and stops. Scheduling is the **generic sync-policy scheduler only**: no tick
+of its own. No `retire_resources`.
+
+**Webhooks** on the generic events route (`handle_whatsapp_event.py`,
+`verify_waha_signature.py`):
+
+- Verifier: HMAC-SHA-512 of the raw bytes with `WHATSAPP_WEBHOOK_HMAC_KEY`,
+  `hmac.compare_digest`, before any parsing. No freshness window (as GitHub's verifier).
+- Routing: the envelope's `metadata["cognee.user_id"]` → that user's active `whatsapp`
+  credentials → the one whose `provider_metadata["session"]` equals the envelope's
+  `session`. No match (a deleted, replaced or disconnected session) drops the event.
+- `message.revoked` → the revoked id goes to `excluded_messages[chat]`, remembered copies
+  of it are forgotten, a sync is requested.
+- `message.edited` → remembered copies are forgotten (the sync picks the edit up).
+- `message.any` opening with `@cognee`, sent after `paired_at` → the assistant, detached.
+- `message.reaction` → rating.
+- `session.status` → recorded for the status card. Nothing is revoked or deleted on a
+  status change (a WAHA restart also reports `STOPPED`); the sync reports `failed_session`
+  and the owner re-pairs.
+
+Slack's 14-day deletion after uninstall is Slack's developer policy; here disconnect with
+`delete_data` is the deletion path.
+
+### 4. Remembered copies
+
+`remember_message.py`, Slack's in shape: dataset `whatsapp` of the member's cognee user,
+`node_set=["whatsapp"]`, `DataItem(literal_text=True, external_metadata={account, chat,
+message id}, data_id=uuid5("whatsapp-remembered:<user>:<account>:<chat>:<message>"))`,
+`run_in_background=True`, `self_improvement=False`; forgotten on edit/revoke events, by the
+member, and on disconnect.
+
+### 5. The assistant
+
+`handle_cognee_message.py`, `handle_cognee_ask.py`, `persistence.py`, `member_link.py`,
+`status.py`. The connected account is the owner's own WhatsApp identity, so Slack's
+mechanisms are translated:
+
+| Slack | WhatsApp |
+|---|---|
+| `@cognee` mention, DM to the app | A message that opens with the text `@cognee`; the owner's "message yourself" chat is the private line |
+| Ephemeral replies | Sent privately: the self chat for the owner, the member's direct chat with the account for others |
+| "Searching…" notice | Typing indicator |
+| Message shortcuts | Replying to a message with `@cognee remember` / `@cognee forget` |
+| 👍 / 👎 buttons | A 👍 / 👎 reaction on the answer, by the asker |
+| Sign in with Slack | A code sent from the member's WhatsApp, confirmed in their logged-in browser |
+| App Home, slash commands | None (`@cognee help`, `@cognee status`) |
+| Bot identity | Every Cognee message opens with a fixed marker line |
+
+- **Commands**: question, `remember <text>`, `remember` (as a reply), `forget` (as a reply;
+  on a synced message, by its author or the owner, it adds to `excluded_messages` and starts
+  a sync), `link`, `unlink`, `status`, `help`.
+- **Who**: the owner (`fromMe`) everywhere. Anyone else only in a chat on
+  `allowed_chat_ids` (empty by default) and only when linked; otherwise the message is
+  ignored without a reply, so contacts never get automatic messages they did not opt into.
+- **What is sent where**: only an answer goes into the chat where it was asked, as a quoted
+  reply. Misses, failures, status, link and help go privately.
+- **What an answer reads**: in a chat, the account dataset scoped to that chat only
+  (`node_name=["whatsapp:chat:<id>"]`, `SearchType.RAG_COMPLETION`: entities are shared
+  across chats, so the hybrid lane would leak relations from other chats). In the owner's
+  self chat, the account dataset whole plus the owner's other datasets
+  (`HYBRID_COMPLETION`). `include_references=True, verbose=True`; a sources line names chat,
+  author and day.
+- **Rendering**: `to_whatsapp(markdown)`: `*bold*`, `_italic_`, `~strike~`, code kept,
+  headings as bold lines, links as `label (url)`.
+- **Ratings**: the answer's WhatsApp message id is chosen before sending
+  (`GET /api/{session}/new-message-id`, `id` on the send request) and stored as the Q&A
+  entry's `context` in session `whatsapp:<account>:<member>`; a reaction finds the entry by
+  scanning the reactor's own session, then `add_feedback` and
+  `apply_feedback_weights_pipeline`, as Slack's `rate_answer` does. The session cache's own
+  expiry applies; with `CACHING=false` answers are sent without rating.
+- **Member link** (`whatsapp_member`, keyed `<account id>:<sender phone-number id>`, a
+  `@lid` sender resolved first). `POST /api/v1/whatsapp/link` (logged in) mints a signed
+  short-lived code and a `wa.me` link that pre-fills `@cognee link <code>`. The message
+  proves the WhatsApp number; the link page then shows that number and the logged-in user
+  confirms it, which proves the cognee account approves that number (a leaked code alone
+  links nothing). Cognee's WhatsApp reply names the cognee account, so a person tricked into
+  sending someone else's code can `@cognee unlink`.
+- Events are acknowledged at once and handled detached; a delivery is answered once, as in
+  Slack, and stored items have deterministic ids.
+
+### 6. Frontend, docs, registries
+
+- Frontend: a WhatsApp card, a pairing page (QR, polling), the chat list with exclusion
+  toggles, the member-link page, a guide page. `cognee-frontend` is mirrored from another
+  repo ("chore: sync cognee-frontend from SaaS repo"): **ask the owner where frontend
+  changes are made** before starting them. The API is complete without the UI.
+- `cognee/tasks/ingestion/connectors/__init__.py`, `.env.template`,
+  `docs/runtime-configuration.md`, `docs/whatsapp-connector.md` (WAHA setup, engines,
+  privacy, the scheduler being opt-in), `examples/guides/whatsapp.py`, `examples/README.md`,
+  `examples/integrations/README.md`.
+
+## Files
+
+New:
+
+- `cognee/tasks/ingestion/connectors/whatsapp.py`, `whatsapp.md`
+- `cognee/modules/integrations/whatsapp/`: `__init__.py` (registers both integrations),
+  `whatsapp_settings.py`, `adapter.py`, `pairing.py`, `sync.py`, `chats.py`,
+  `handle_whatsapp_event.py`, `verify_waha_signature.py`, `handle_cognee_message.py`,
+  `handle_cognee_ask.py`, `remember_message.py`, `member_link.py`, `persistence.py`,
+  `status.py`
+- `cognee/api/v1/whatsapp/routers/get_whatsapp_router.py`
+- Tests: `cognee/tests/unit/tasks/connectors/{fake_waha.py, test_whatsapp_source.py,
+  test_whatsapp_client.py}`, `cognee/tests/unit/modules/integrations/test_whatsapp_*.py`,
+  `cognee/tests/integration/tasks/connectors/test_whatsapp_{ingestion,forget,remembered_messages}.py`
+
+Changed: `cognee/modules/integrations/ingestion.py` (`_PROVIDERS`),
+`cognee/modules/integrations/outbound.py` (docstring),
+`cognee/tasks/ingestion/connectors/__init__.py`, `cognee/api/client.py`, and the tests
+`test_ingestion_contract.py` (pin the resource name), `test_outbound_redirects.py`
+(`_CASES`), `test_app_registration.py`, `cognee/tests/journeys/api_routes_snapshot.json`
+(regenerate with `COGNEE_UPDATE_API_SNAPSHOT=1`).
+
+Reused as they are: `dlt_utils.{guarded_rows, with_retries, DOCUMENT_SOURCE_ATTR,
+PIPELINE_SCOPE_ATTR, NODE_SET_COLUMN, STRUCTURE_COLUMN}`; `ingestion.{run_sync, sync_scopes,
+request_rerun_if_running, sync_is_paused, dataset_name_for_account, resource_name}`;
+`credentials.{upsert_credential, change_provider_metadata, get_credential_by_account,
+list_active_credentials_for_user, require_active_credential, record_sync_result}`;
+`oauth_flow.{make_state, validate_state}`; `outbound.{require_outbound_http,
+client_session}`; `background.spawn_background`; `ingest_dlt_source.drop_dlt_dataset`.
+Copied from Slack and adapted: `_title` / `split_title`, `resolve_owner_user_id`,
+`record_answer` / `rate_answer` / `apply_answer_feedback` / `forget_answer_records`,
+`_extract_fact`, `_cited_chunks`, `_used_graph_elements`, the `ask` search calls.
+
+## Spike first (a WAHA container and a test WhatsApp account)
+
+Row ids, column set, node set names and the title format are frozen once released.
+
+1. Paging: can `chats/all/messages` return an empty page before the end (rows are filtered
+   after paging; GOWS drops reactions and protocol messages at read time)? Fix the page rule.
+2. Cost of a full pass on NOWEB and on GOWS for a large account (requests, seconds, bytes),
+   and the cognee-side cost of a sync with tens of thousands of rows in one table.
+3. GOWS: are edits visible on read-back; what a revoked message looks like in its store.
+4. `all`: which chat kinds come back; when `from` / `participant` are `@lid`; how reliably
+   `GET /lids/{lid}` resolves them. This fixes the chat id rule.
+5. Contact and group name fields per engine; where a push name is in `_data`.
+6. `me.id` after re-pairing the same number; the self chat's id.
+7. Whether a supplied message `id` is honoured on send and is the id a reaction event names.
+8. What `message.any` delivers after a reconnect or re-pair (old messages replayed?), to
+   confirm the `paired_at` boundary is enough.
+9. Session creation with webhooks in one call; `session.status` sequence on phone logout.
+
+## Order of work
+
+One branch from `dev` (`feature/<LINEAR-KEY>-whatsapp-connector`: the PR check needs a
+Linear key), one commit per step, each step green before the next:
+
+0. Run the spike; record the answers in `docs/whatsapp-connector-plan.md` and correct the
+   plan there where they change it.
+1. Source, client, `fake_waha.py`, unit tests, `whatsapp.md`, SDK example.
+2. `_PROVIDERS`, sync, integration tests (real `add` + `cognify`, `mock_ai`).
+3. Settings, pairing, adapter, chat exclusion; route tests; snapshot.
+4. Events: verifier, routing, revokes, session status; remembered copies.
+5. Assistant: commands, answers, ratings, member link.
+6. Docs, `.env.template`, examples; frontend once its home is settled.
+
+## Verification
+
+- Unit, no network: `pytest cognee/tests/unit/tasks/connectors/ -k whatsapp` and
+  `pytest cognee/tests/unit/modules/integrations/ -k whatsapp`. The source tests drive the
+  walker with a dict as state and through a real `dlt.pipeline` on SQLite against
+  `fake_waha.py`: first pass; idle pass emits nothing; a new message re-renders one day; an
+  edit lands; a revoked id leaves its day; **a store that lost messages or was reset deletes
+  nothing**; a late old message is added; an excluded chat is tombstoned; cut and resume;
+  a renamed contact emits nothing; the key is in no error.
+- Integration, mocked LLM: `pytest cognee/tests/integration/tasks/connectors/ -k whatsapp`.
+- Contracts: `test_ingestion_contract.py`, `test_outbound_redirects.py`,
+  `test_app_registration.py`, `cognee/tests/journeys/test_http_api_journey.py`.
+- `ruff check . && ruff format --check .`; `pre-commit run --all-files`.
+- Live, by hand: WAHA in Docker on NOWEB, then GOWS; pair through `POST
+  /api/v1/whatsapp/pairing`; check a document per chat-day and
+  `recall(..., node_name=["whatsapp:chat:<id>"])`; edit and delete a message; exclude a chat;
+  ask `@cognee` in the self chat and in a group; rate by reaction; link a second number;
+  re-pair; disconnect with `delete_data`.
+
+## Risks the owner should know
+
+- WAHA automates a personal account as a linked device. It is unofficial, WhatsApp
+  restricts accounts it considers automated, and the assistant sends messages from the
+  owner's number.
+- With decisions 2 and 4, every private chat, including other people's messages, goes to
+  the configured LLM and embedding providers as soon as the QR is scanned. Excluding a chat
+  afterwards removes its documents, not the fact that its text was processed.
+- A message deleted in WhatsApp while cognee or WAHA was not receiving events stays in
+  memory until someone forgets it.
+- `WHATSAPP_WAHA_API_KEY` is an admin key over every session on that WAHA server, and one
+  webhook secret covers all sessions.
+- Without a sync policy and `INTEGRATIONS_SYNC_SCHEDULER_ENABLED`, a connection syncs only
+  on pairing, on "Sync now", after a revoke or forget, and after an exclusion change.
+- A pairing session that is never scanned stays in WAHA until deleted; no sweep is planned,
+  since it would need an age rule nobody asked for.
