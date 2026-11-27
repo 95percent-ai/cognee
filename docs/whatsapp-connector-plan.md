@@ -15,8 +15,10 @@ into the PR title).
 | 0. Spike against a live WAHA | The part that needs no account is done ("Checked on 2026-11-27 without an account"). The rest needs a WhatsApp account to pair, which only the owner can provide |
 | 1. Source, client, fake, unit tests, `whatsapp.md`, SDK example | Done, against the in-memory WAHA only |
 | 2. `_PROVIDERS`, sync, integration tests | Done: the `_PROVIDERS` entry, the pinned table name, the integration tests (real `add` + `cognify`, mocked LLM), and `whatsapp/sync.py` with `whatsapp_settings.py` |
-| 3. Pairing, adapter, chat exclusion routes | Not started. The settings class exists; nothing registers the integration yet |
-| 4. to 6. | Not started |
+| 3. Pairing, adapter, chat exclusion routes | Done: `waha.py`, `pairing.py`, `adapter.py`, `chats.py`, `/api/v1/whatsapp/{pairing,chats}`, registration, routes snapshot, `.env.template`. Completing a pairing (a session reaching `WORKING`) is tested against stand-ins only |
+| 4. Events: verifier, routing, revokes; remembered copies | Not started. The adapter has no `webhook_verifier` yet, so `/api/v1/integrations/whatsapp/events` answers 404 |
+| 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
+| 6. Docs, examples READMEs, frontend | Not started |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -39,6 +41,11 @@ pending under "Pending verification".
   repeats its last second, and the empty page below it), because a short page does not mean
   the end.
 - **The example does not prune** the local cognee data before it syncs.
+- **A pairing token lives ten minutes** (`oauth_flow`'s state lifetime). A QR code scanned
+  after that leaves a working WAHA session that no call can claim; it has to be deleted
+  in WAHA. To raise with the owner before release.
+- **The previous session is removed after the new one is stored**, not before: a failed
+  store must not leave the connection naming a session that is gone.
 - **Pure steps are functions.** The owner asked for functional patterns where they fit
   (2026-11-27): `to_record`, `merge_day` and `render_row` take values and return values,
   and the walker class only reads, buffers and yields. Keep that split in the host code.

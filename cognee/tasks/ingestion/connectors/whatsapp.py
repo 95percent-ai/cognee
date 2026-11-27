@@ -55,7 +55,7 @@ and anyone with read access to the target dataset can see it.
 import json
 import re
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from typing import Any, NoReturn
 from urllib.parse import quote, urlparse
@@ -136,6 +136,20 @@ class WahaSessionError(WahaAPIError):
     pairing it again helps."""
 
 
+def error_for_status(route: str, status: int) -> WahaAPIError | None:
+    """The error an HTTP status of WAHA stands for; ``None`` for a success."""
+    if 200 <= status < 300:
+        return None
+    if status >= 500:
+        return WahaUnavailableError(route, f"http_{status}")
+    if status in (401, 403):
+        return WahaAuthError(route, f"http_{status}")
+    if status == 422:
+        # WAHA's answer for a session that is not WORKING, or does not exist.
+        return WahaSessionError(route, "session_not_working")
+    return WahaAPIError(route, f"http_{status}")
+
+
 # ---------------------------------------------------------------------------
 # Transport
 # ---------------------------------------------------------------------------
@@ -202,16 +216,9 @@ class WahaClient:
                 response = http.get(url, params=dict(params), headers={"X-Api-Key": self._api_key})
         except httpx.HTTPError as exc:
             raise WahaUnavailableError(route, f"unreachable_{type(exc).__name__}") from None
-        status = response.status_code
-        if status >= 500:
-            raise WahaUnavailableError(route, f"http_{status}")
-        if status in (401, 403):
-            raise WahaAuthError(route, f"http_{status}")
-        if status == 422:
-            # WAHA's answer for a session that is not WORKING.
-            raise WahaSessionError(route, "session_not_working")
-        if status != 200:
-            raise WahaAPIError(route, f"http_{status}")
+        error = error_for_status(route, response.status_code)
+        if error is not None:
+            raise error
         try:
             return response.json()
         except ValueError:
@@ -244,7 +251,7 @@ def message_key(message_id: Any) -> str:
     return parts[2] if len(parts) >= 3 and parts[0] in ("true", "false") else message_id
 
 
-def _chat_kind(chat: str) -> str | None:
+def chat_kind(chat: str) -> str | None:
     """``group`` or ``direct``; ``None`` for what is never synced (status, broadcast lists,
     channels, anything else)."""
     if chat.endswith("@g.us"):
@@ -252,6 +259,61 @@ def _chat_kind(chat: str) -> str | None:
     if chat.endswith(("@c.us", "@lid")):
         return "direct"
     return None
+
+
+def contact_names(contacts: Iterable[Any]) -> dict[str, str]:
+    """``id -> name`` out of WAHA's contact list. The saved name first: a push name is what
+    the person calls themselves and changes more often."""
+    names: dict[str, str] = {}
+    for contact in contacts:
+        if not isinstance(contact, dict):
+            continue
+        name = contact.get("name") or contact.get("pushname") or contact.get("pushName")
+        jid = normalize_jid(contact.get("id"))
+        if jid and isinstance(name, str) and name.strip():
+            names[jid] = name.strip()
+    return names
+
+
+def group_names(groups: Any) -> dict[str, str] | None:
+    """``id -> subject`` out of WAHA's group list; ``None`` when it is neither shape.
+
+    NOWEB answers an object keyed by id and names the subject ``subject``; GOWS answers a
+    list and names it ``Name``.
+    """
+    listed = list(groups.values()) if isinstance(groups, dict) else groups
+    if not isinstance(listed, list):
+        return None
+    names: dict[str, str] = {}
+    for group in listed:
+        if not isinstance(group, dict):
+            continue
+        jid = normalize_jid(group.get("id") or group.get("JID"))
+        name = group.get("subject") or group.get("Name") or group.get("name")
+        if jid and isinstance(name, str) and name.strip():
+            names[jid] = name.strip()
+    return names
+
+
+def lid_numbers(entries: Iterable[Any]) -> dict[str, str]:
+    """``LID -> phone-number id`` for the LIDs WAHA knows the number of."""
+    pairs = (
+        (normalize_jid(entry.get("lid")), normalize_jid(entry.get("pn")))
+        for entry in entries
+        if isinstance(entry, dict)
+    )
+    return {lid: number for lid, number in pairs if lid and number}
+
+
+def display_name(jid: str, *, account_id: str, own_name: str, contacts: Mapping[str, str]) -> str:
+    """The name a reader sees for ``jid``: the account's own name, the contact's, else the
+    phone number, else the id as it is."""
+    if jid == account_id and own_name:
+        return own_name
+    if contacts.get(jid):
+        return contacts[jid]
+    user, _, server = jid.partition("@")
+    return f"+{user}" if server == "c.us" and user.isdigit() else jid or "unknown"
 
 
 def _day(ts: int) -> str:
@@ -324,7 +386,7 @@ def to_record(
         return None
     if from_me:
         sender = account_id
-    elif _chat_kind(chat) == "group":
+    elif chat_kind(chat) == "group":
         sender = canonical(normalize_jid(message.get("participant")))
     else:
         sender = chat
@@ -394,7 +456,7 @@ def render_row(
         "url": None,  # WhatsApp has no link to a message
         "messages": _dumps(records),
         "_deleted": False,
-        NODE_SET_COLUMN: [f"whatsapp:chat:{chat}", f"whatsapp:{_chat_kind(chat)}"],
+        NODE_SET_COLUMN: [f"whatsapp:chat:{chat}", f"whatsapp:{chat_kind(chat)}"],
         STRUCTURE_COLUMN: {"ancestors": [container]},
     }
 
@@ -600,65 +662,39 @@ class _Walker:
         """Contact and group names, in two lists, the first time a row is rendered."""
         if self.contacts is not None:
             return
-        contacts: dict[str, str] = {}
         # The contact list takes the session as a query parameter, not in its path.
-        for contact in self._paged(CONTACTS_ROUTE, {"session": self.session}):
-            if not isinstance(contact, dict):
-                continue
-            # The saved name first: a push name is what the person calls themselves and
-            # changes more often.
-            name = contact.get("name") or contact.get("pushname") or contact.get("pushName")
-            jid = normalize_jid(contact.get("id"))
-            if jid and isinstance(name, str) and name.strip():
-                contacts[jid] = name.strip()
-        groups = self._call(GROUPS_ROUTE, params={"exclude": "participants"}, session=self.session)
-        # NOWEB answers an object keyed by id, GOWS a list; NOWEB names the subject
-        # ``subject``, GOWS ``Name``.
-        listed = list(groups.values()) if isinstance(groups, dict) else groups
-        if not isinstance(listed, list):
+        contacts = contact_names(self._paged(CONTACTS_ROUTE, {"session": self.session}))
+        groups = group_names(
+            self._call(GROUPS_ROUTE, params={"exclude": "participants"}, session=self.session)
+        )
+        if groups is None:
             self._malformed(GROUPS_ROUTE, "invalid_response")
-        for group in listed:
-            if not isinstance(group, dict):
-                continue
-            jid = normalize_jid(group.get("id") or group.get("JID"))
-            name = group.get("subject") or group.get("Name") or group.get("name")
-            if jid and isinstance(name, str) and name.strip():
-                self.groups[jid] = name.strip()
-        self.contacts = contacts
+        self.groups, self.contacts = groups, contacts
 
     def _canonical(self, jid: str) -> str:
         """``jid`` as a phone-number id when WAHA knows the number behind an LID."""
         if not jid.endswith("@lid"):
             return jid
         if self.lids is None:
-            lids: dict[str, str] = {}
-            for entry in self._paged(LIDS_ROUTE, {}, session=self.session):
-                if isinstance(entry, dict):
-                    lid, number = normalize_jid(entry.get("lid")), normalize_jid(entry.get("pn"))
-                    if lid and number:
-                        lids[lid] = number
-            self.lids = lids
+            self.lids = lid_numbers(self._paged(LIDS_ROUTE, {}, session=self.session))
         return self.lids.get(jid, jid)
 
     def _name(self, jid: str) -> str:
-        if jid == self.account_id and self.own_name:
-            return self.own_name
-        known = (self.contacts or {}).get(jid)
-        if known:
-            return known
-        user, _, server = jid.partition("@")
-        return f"+{user}" if server == "c.us" and user.isdigit() else jid or "unknown"
+        return display_name(
+            jid,
+            account_id=self.account_id,
+            own_name=self.own_name,
+            contacts=self.contacts or {},
+        )
 
     def _chat_name(self, chat: str) -> str:
-        if chat.endswith("@g.us"):
-            return self.groups.get(chat, "")
-        return self._name(chat)
+        return self.groups.get(chat, "") if chat.endswith("@g.us") else self._name(chat)
 
     # -- reading -------------------------------------------------------------
     def _take(self, message: dict[str, Any], ts: int, key: str) -> None:
         """Put one message into its chat's day, unless nothing of it is content."""
         chat = self._canonical(normalize_jid(message.get("from")))
-        if _chat_kind(chat) is None or chat in self.excluded_chats:
+        if chat_kind(chat) is None or chat in self.excluded_chats:
             return
         record = to_record(
             message, ts, key, chat=chat, account_id=self.account_id, canonical=self._canonical
