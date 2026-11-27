@@ -14,8 +14,9 @@ into the PR title).
 |---|---|
 | 0. Spike against a live WAHA | The part that needs no account is done ("Checked on 2026-11-27 without an account"). The rest needs a WhatsApp account to pair, which only the owner can provide |
 | 1. Source, client, fake, unit tests, `whatsapp.md`, SDK example | Done, against the in-memory WAHA only |
-| 2. `_PROVIDERS`, sync, integration tests | `_PROVIDERS` entry, the pinned table name and the integration tests (real `add` + `cognify`, mocked LLM) are done. `sync.py` waits for step 3: it needs the settings and the credential shape |
-| 3. to 6. | Not started |
+| 2. `_PROVIDERS`, sync, integration tests | Done: the `_PROVIDERS` entry, the pinned table name, the integration tests (real `add` + `cognify`, mocked LLM), and `whatsapp/sync.py` with `whatsapp_settings.py` |
+| 3. Pairing, adapter, chat exclusion routes | Not started. The settings class exists; nothing registers the integration yet |
+| 4. to 6. | Not started |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
