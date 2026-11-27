@@ -271,12 +271,15 @@ def row_id(chat: str, day: str) -> str:
     return f"{chat}:day:{day}"
 
 
+def _snippet(text: str, words: int) -> str:
+    parts = text.split()
+    return " ".join(parts[:words]) + ("…" if len(parts) > words else "")
+
+
 def _title(text: str, author: str, ts: int) -> str:
     """The first words, the author and the day: free of the chat name, so a renamed chat
     re-cognifies nothing."""
-    words = text.split()
-    snippet = " ".join(words[:_TITLE_WORDS]) + ("…" if len(words) > _TITLE_WORDS else "")
-    return f"{snippet} — {author}, {_day(ts)}"
+    return f"{_snippet(text, _TITLE_WORDS)} — {author}, {_day(ts)}"
 
 
 def _dumps(records: list[dict[str, Any]]) -> str:
@@ -293,6 +296,107 @@ def _attachment(message: dict[str, Any]) -> list[str]:
         return [name.strip()]
     kind = media.get("mimetype")
     return [kind.split("/", 1)[0] if isinstance(kind, str) and kind else "attachment"]
+
+
+# ---------------------------------------------------------------------------
+# Pure steps: a message's facts, a day's merge, a row. No I/O and no state, so each is
+# tested on its own; the walker below only reads, buffers and yields.
+# ---------------------------------------------------------------------------
+def to_record(
+    message: dict[str, Any],
+    ts: int,
+    key: str,
+    *,
+    chat: str,
+    account_id: str,
+    canonical: Callable[[str], str],
+) -> dict[str, Any] | None:
+    """The facts of one message of ``chat``, with ids and no names; ``None`` when nothing
+    of it is content. ``canonical`` maps a WhatsApp id to the one the source keys by."""
+    from_me = bool(message.get("fromMe"))
+    text = message.get("body")
+    text = text.strip() if isinstance(text, str) else ""
+    # Talk to the assistant, and what the assistant sent, is not what the chat said.
+    if _COMMAND.match(text) or (from_me and text.split("\n", 1)[0] == ASSISTANT_MARKER):
+        return None
+    files = _attachment(message)
+    if not text and not files:
+        return None
+    if from_me:
+        sender = account_id
+    elif _chat_kind(chat) == "group":
+        sender = canonical(normalize_jid(message.get("participant")))
+    else:
+        sender = chat
+    record: dict[str, Any] = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
+    if files:
+        record["files"] = files
+    reply = message.get("replyTo")
+    if isinstance(reply, dict) and (reply.get("body") or reply.get("id")):
+        record["reply"] = {
+            "id": message_key(reply.get("id")),
+            "from": canonical(normalize_jid(reply.get("participant"))),
+            "text": _snippet(reply.get("body") or "", _REPLY_WORDS),
+        }
+    return record
+
+
+def merge_day(
+    stored: str | None, read: Mapping[str, dict[str, Any]], excluded: Collection[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """A day's messages after a run, and whether they differ from what is stored.
+
+    ``stored`` is the row's ``messages`` column, ``read`` the messages read now by id. A
+    message read again replaces its stored record (an edit); one that is only stored stays
+    (WAHA not showing it means nothing); one in ``excluded`` goes.
+    """
+    try:
+        before = json.loads(stored) if stored else []
+    except ValueError:
+        raise WhatsAppSourceError("WhatsApp: a stored row's messages are not JSON") from None
+    merged = {record["id"]: record for record in before} | dict(read)
+    after = sorted(
+        (record for key, record in merged.items() if key not in excluded),
+        key=lambda record: (record["ts"], record["id"]),
+    )
+    return after, after != before
+
+
+def render_row(
+    chat: str,
+    day: str,
+    records: list[dict[str, Any]],
+    *,
+    name_of: Callable[[str], str],
+    chat_name: str,
+) -> dict[str, Any]:
+    """The document of one chat-day from its messages, oldest first. ``name_of`` turns a
+    sender id into the name a reader sees; ``records`` is not empty."""
+
+    def block(record: dict[str, Any]) -> str:
+        lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {record['text']}".rstrip()]
+        reply = record.get("reply")
+        if reply:
+            quoted = f': "{reply["text"]}"' if reply.get("text") else ""
+            whom = f" to {name_of(reply['from'])}" if reply.get("from") else ""
+            lines.append(f"In reply{whom}{quoted}")
+        if record.get("files"):
+            lines.append(f"Attached: {', '.join(record['files'])}")
+        return "\n".join(lines)
+
+    first = records[0]
+    opening = first["text"] or f"Attached: {', '.join(first.get('files', []))}"
+    container = {"kind": "whatsapp_chat", "id": chat} | ({"name": chat_name} if chat_name else {})
+    return {
+        "id": row_id(chat, day),
+        "title": _title(opening, name_of(first["from"]), first["ts"]),
+        "content": "\n\n".join(map(block, records)),
+        "url": None,  # WhatsApp has no link to a message
+        "messages": _dumps(records),
+        "_deleted": False,
+        NODE_SET_COLUMN: [f"whatsapp:chat:{chat}", f"whatsapp:{_chat_kind(chat)}"],
+        STRUCTURE_COLUMN: {"ancestors": [container]},
+    }
 
 
 class _CutShort(Exception):
@@ -536,9 +640,6 @@ class _Walker:
             self.lids = lids
         return self.lids.get(jid, jid)
 
-    def _author(self, record: dict[str, Any]) -> str:
-        return self._name(self.account_id if record.get("me") else record.get("from", ""))
-
     def _name(self, jid: str) -> str:
         if jid == self.account_id and self.own_name:
             return self.own_name
@@ -557,56 +658,15 @@ class _Walker:
     def _take(self, message: dict[str, Any], ts: int, key: str) -> None:
         """Put one message into its chat's day, unless nothing of it is content."""
         chat = self._canonical(normalize_jid(message.get("from")))
-        kind = _chat_kind(chat)
-        if kind is None or chat in self.excluded_chats:
+        if _chat_kind(chat) is None or chat in self.excluded_chats:
             return
-        from_me = bool(message.get("fromMe"))
-        text = message.get("body")
-        text = text.strip() if isinstance(text, str) else ""
-        # Talk to the assistant, and what the assistant sent, is not what the chat said.
-        if _COMMAND.match(text) or (from_me and text.split("\n", 1)[0] == ASSISTANT_MARKER):
-            return
-        files = _attachment(message)
-        if not text and not files:
-            return
-        if from_me:
-            sender = self.account_id
-        elif kind == "group":
-            sender = self._canonical(normalize_jid(message.get("participant")))
-        else:
-            sender = chat
-        record: dict[str, Any] = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
-        if files:
-            record["files"] = files
-        reply = message.get("replyTo")
-        if isinstance(reply, dict) and (reply.get("body") or reply.get("id")):
-            words = (reply.get("body") or "").split()
-            snippet = " ".join(words[:_REPLY_WORDS]) + ("…" if len(words) > _REPLY_WORDS else "")
-            record["reply"] = {
-                "id": message_key(reply.get("id")),
-                "from": self._canonical(normalize_jid(reply.get("participant"))),
-                "text": snippet,
-            }
-        self.buffer.setdefault((chat, _day(ts)), {})[key] = record
+        record = to_record(
+            message, ts, key, chat=chat, account_id=self.account_id, canonical=self._canonical
+        )
+        if record is not None:
+            self.buffer.setdefault((chat, _day(ts)), {})[key] = record
 
     # -- merging and rendering ------------------------------------------------
-    def _merged(
-        self, chat: str, stored: str | None, read: dict[str, dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """The day's messages after this run, and whether they differ from what is stored."""
-        try:
-            before = json.loads(stored) if stored else []
-        except ValueError:
-            raise WhatsAppSourceError("WhatsApp: a stored row's messages are not JSON") from None
-        merged = {record["id"]: record for record in before}
-        merged.update(read)
-        excluded = self.excluded.get(chat, frozenset())
-        after = sorted(
-            (record for key, record in merged.items() if key not in excluded),
-            key=lambda record: (record["ts"], record["id"]),
-        )
-        return after, after != before
-
     def _row(
         self, chat: str, day: str, stored: str | None, read: dict[str, dict[str, Any]]
     ) -> Iterator[dict[str, Any]]:
@@ -615,7 +675,7 @@ class _Walker:
         key = row_id(chat, day)
         if key in self.emitted:
             return  # yielded by this run already; the next pass merges what is newer
-        records, changed = self._merged(chat, stored, read)
+        records, changed = merge_day(stored, read, self.excluded.get(chat, frozenset()))
         if not changed:
             self.stats["skipped"] += 1
             return
@@ -628,34 +688,8 @@ class _Walker:
         # day is then merged again when the run finishes.
         self._load_names()
         self.emitted.add(key)
-        blocks = []
-        for record in records:
-            lines = [f"[{_when(record['ts'])}] {self._author(record)}: {record['text']}".rstrip()]
-            reply = record.get("reply")
-            if reply:
-                quoted = f': "{reply["text"]}"' if reply.get("text") else ""
-                whom = f" to {self._name(reply['from'])}" if reply.get("from") else ""
-                lines.append(f"In reply{whom}{quoted}")
-            if record.get("files"):
-                lines.append(f"Attached: {', '.join(record['files'])}")
-            blocks.append("\n".join(lines))
-        first = records[0]
-        opening = first["text"] or f"Attached: {', '.join(first.get('files', []))}"
-        container = {"kind": "whatsapp_chat", "id": chat}
-        name = self._chat_name(chat)
-        if name:
-            container["name"] = name
         self.stats["emitted"] += 1
-        yield {
-            "id": key,
-            "title": _title(opening, self._author(first), first["ts"]),
-            "content": "\n\n".join(blocks),
-            "url": None,  # WhatsApp has no link to a message
-            "messages": _dumps(records),
-            "_deleted": False,
-            NODE_SET_COLUMN: [f"whatsapp:chat:{chat}", f"whatsapp:{_chat_kind(chat)}"],
-            STRUCTURE_COLUMN: {"ancestors": [container]},
-        }
+        yield render_row(chat, day, records, name_of=self._name, chat_name=self._chat_name(chat))
 
     def _flush(self, done: Callable[[str], bool]) -> Iterator[dict[str, Any]]:
         """Merge and yield every buffered day ``done`` says the walk has left."""

@@ -26,8 +26,11 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     WahaUnavailableError,
     WhatsAppSourceError,
     _iter_rows,
+    merge_day,
     message_key,
     normalize_jid,
+    render_row,
+    to_record,
     whatsapp_source,
 )
 from cognee.tasks.ingestion.dlt_utils import DOCUMENT_COLUMN_HINTS
@@ -262,6 +265,78 @@ def test_a_lid_is_resolved_to_the_phone_number_when_waha_knows_it():
 def test_an_account_without_lids_never_asks_for_them():
     fake, _, _ = synced()
     assert fake.requests(LIDS_ROUTE) == []
+
+
+# --- the pure steps ---
+
+
+def _record(key: str, minute: int, text: str = "text", sender: str = ANA) -> dict:
+    return {"id": key, "ts": at(0, minute), "from": sender, "me": False, "text": text}
+
+
+def test_merge_day_keeps_what_is_only_stored_and_takes_the_newer_read():
+    stored = json.dumps([_record("A1", 1, "old"), _record("A2", 2)])
+    read = {"A1": _record("A1", 1, "edited"), "A3": _record("A3", 0)}
+    merged, changed = merge_day(stored, read, frozenset())
+    assert [(m["id"], m["text"]) for m in merged] == [
+        ("A3", "text"),
+        ("A1", "edited"),
+        ("A2", "text"),
+    ]
+    assert changed
+
+
+def test_merge_day_reports_no_change_for_the_same_messages_in_any_order():
+    stored = json.dumps([_record("A1", 1), _record("A2", 2)])
+    read = {"A2": _record("A2", 2), "A1": _record("A1", 1)}
+    assert merge_day(stored, read, frozenset()) == ([_record("A1", 1), _record("A2", 2)], False)
+    assert merge_day(stored, {}, frozenset())[1] is False
+    assert merge_day(None, {}, frozenset()) == ([], False)
+
+
+def test_merge_day_drops_an_excluded_message_from_both_sides():
+    stored = json.dumps([_record("A1", 1), _record("A2", 2)])
+    merged, changed = merge_day(stored, {"A3": _record("A3", 3)}, frozenset({"A1", "A3"}))
+    assert [m["id"] for m in merged] == ["A2"] and changed
+
+
+def test_merge_day_refuses_a_stored_row_it_cannot_read():
+    with pytest.raises(WhatsAppSourceError, match="not JSON"):
+        merge_day("{not json", {}, frozenset())
+
+
+def test_to_record_reads_a_group_member_through_the_id_mapping():
+    message = {"fromMe": False, "body": " hi ", "participant": "777@lid"}
+    record = to_record(
+        message, at(0), "G1", chat=TEAM, account_id=ACCOUNT, canonical={"777@lid": ANA}.get
+    )
+    assert record == {"id": "G1", "ts": at(0), "from": ANA, "me": False, "text": "hi"}
+
+
+def test_to_record_is_none_for_a_command_and_for_nothing():
+    kwargs = {"chat": ANA, "account_id": ACCOUNT, "canonical": lambda jid: jid}
+    assert to_record({"body": "@cognee status"}, at(0), "A1", **kwargs) is None
+    assert to_record({"body": ""}, at(0), "A1", **kwargs) is None
+    assert to_record({"body": "@cognee"}, at(0), "A1", **kwargs) is None
+
+
+def test_render_row_is_a_function_of_its_messages_and_names():
+    records = [_record("A1", 1, "first"), _record("A2", 2, "second", sender=ACCOUNT)]
+    names = {ANA: "Ana Lee", ACCOUNT: OWNER}
+    row = render_row(ANA, "2026-11-05", records, name_of=names.__getitem__, chat_name="Ana Lee")
+    assert row["id"] == day_id(ANA, 0) and row["title"] == "first — Ana Lee, 2026-11-05"
+    assert row["content"] == (
+        f"[2026-11-05 10:01 UTC] Ana Lee: first\n\n[2026-11-05 10:02 UTC] {OWNER}: second"
+    )
+    assert json.loads(row["messages"]) == records
+    # No chat name: the container carries none, and the same input gives the same row.
+    unnamed = render_row(ANA, "2026-11-05", records, name_of=names.__getitem__, chat_name="")
+    assert unnamed[dlt_utils.STRUCTURE_COLUMN] == {
+        "ancestors": [{"kind": "whatsapp_chat", "id": ANA}]
+    }
+    assert (
+        render_row(ANA, "2026-11-05", records, name_of=names.__getitem__, chat_name="") == unnamed
+    )
 
 
 # --- the pass and the merge ---

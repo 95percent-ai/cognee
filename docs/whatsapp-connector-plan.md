@@ -14,7 +14,7 @@ into the PR title).
 |---|---|
 | 0. Spike against a live WAHA | **Not done.** Needs a WAHA container and a WhatsApp account to pair, which only the owner can provide |
 | 1. Source, client, fake, unit tests, `whatsapp.md`, SDK example | Done, against the in-memory WAHA only |
-| 2. `_PROVIDERS`, sync, integration tests | Not started |
+| 2. `_PROVIDERS`, sync, integration tests | `_PROVIDERS` entry, the pinned table name and the integration tests (real `add` + `cognify`, mocked LLM) are done. `sync.py` waits for step 3: it needs the settings and the credential shape |
 | 3. to 6. | Not started |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
@@ -38,6 +38,9 @@ pending under "Pending verification".
   repeats its last second, and the empty page below it), because a short page does not mean
   the end.
 - **The example does not prune** the local cognee data before it syncs.
+- **Pure steps are functions.** The owner asked for functional patterns where they fit
+  (2026-11-27): `to_record`, `merge_day` and `render_row` take values and return values,
+  and the walker class only reads, buffers and yields. Keep that split in the host code.
 
 ## Context
 
