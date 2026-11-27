@@ -12,7 +12,7 @@ into the PR title).
 
 | Step | State |
 |---|---|
-| 0. Spike against a live WAHA | **Not done.** Needs a WAHA container and a WhatsApp account to pair, which only the owner can provide |
+| 0. Spike against a live WAHA | The part that needs no account is done ("Checked on 2026-11-27 without an account"). The rest needs a WhatsApp account to pair, which only the owner can provide |
 | 1. Source, client, fake, unit tests, `whatsapp.md`, SDK example | Done, against the in-memory WAHA only |
 | 2. `_PROVIDERS`, sync, integration tests | `_PROVIDERS` entry, the pinned table name and the integration tests (real `add` + `cognify`, mocked LLM) are done. `sync.py` waits for step 3: it needs the settings and the credential shape |
 | 3. to 6. | Not started |
@@ -412,6 +412,49 @@ Copied from Slack and adapted: `_title` / `split_title`, `resolve_owner_user_id`
 ## Spike first (a WAHA container and a test WhatsApp account)
 
 Row ids, column set, node set names and the title format are frozen once released.
+
+### Checked on 2026-11-27 without an account
+
+Against `devlikeapro/waha:noweb` 2026.10.1 in Docker (`WHATSAPP_DEFAULT_ENGINE=NOWEB`,
+`WAHA_API_KEY` set), sessions created and never paired:
+
+- A missing or wrong key answers 401 `{"message": "Unauthorized"}`.
+- `GET /api/server/version` gives `{"version", "engine", "tier", ...}`: the engine can be
+  checked before a session is created.
+- `POST /api/sessions` with `webhooks` (+ `hmac.key`), `metadata`, `ignore` and
+  `noweb.store` in one call answers 201 with status `STARTING` and echoes the config; the
+  session is `SCAN_QR_CODE` within about a second. Item 9 below, first half: confirmed.
+- `GET /api/sessions/{session}` answers at once with `status`, `me: null` and
+  `engine: {"engine": "NOWEB"}` before pairing; a missing session is 404
+  `"Session not found"`.
+- `GET /api/{session}/auth/qr?format=raw` (with `Accept: application/json`) answers
+  `{"value": "https://wa.me/settings/linked_devices#..."}`.
+- Every read route (`chats/all/messages`, `contacts/all`, `groups`, `lids`,
+  `new-message-id`) on a session that is not `WORKING` waits **10 seconds** and answers 422
+  `{"error": "Session status is not as expected...", "status": "SCAN_QR_CODE"}`; on a
+  missing session it waits 5 seconds and answers 422. The source asks the session route
+  first, so it never pays that wait.
+- A `session.status` webhook arrives within milliseconds of each change
+  (`STARTING`, `SCAN_QR_CODE`, `STOPPED` on stop), signed: `X-Webhook-Hmac` is the hex
+  SHA-512 HMAC of the raw body with the session's `hmac.key`
+  (`X-Webhook-Hmac-Algorithm: sha512`), with `X-Webhook-Request-Id` and
+  `X-Webhook-Timestamp`. The envelope is `{id: "evt_<ulid>", timestamp (ms), event,
+  session, metadata, me, engine, environment, payload}`; `metadata` echoes the session's
+  (`cognee.user_id`), and `me` is null before pairing, which is why events are routed by
+  metadata and session name.
+- A webhook the receiver refuses is retried every 2 seconds, 15 times.
+- A container reaches a listener on the Docker host only if the host firewall lets it:
+  `WHATSAPP_WEBHOOK_URL` must be an address WAHA can connect to.
+
+To run it again:
+
+```bash
+docker run -d --name waha-spike -p 127.0.0.1:3055:3000 \
+    -e WHATSAPP_DEFAULT_ENGINE=NOWEB -e WAHA_API_KEY=<key> \
+    -v <dir>:/app/.sessions devlikeapro/waha:noweb
+```
+
+### Still open: needs a paired account
 
 1. Paging: can `chats/all/messages` return an empty page before the end (rows are filtered
    after paging; GOWS drops reactions and protocol messages at read time)? Fix the page rule.
