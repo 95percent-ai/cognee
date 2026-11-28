@@ -19,6 +19,7 @@ into the PR title).
 | 4. Events: verifier, routing, revokes; remembered copies | Not started. The adapter has no `webhook_verifier` yet, so `/api/v1/integrations/whatsapp/events` answers 404 |
 | 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
 | 6. Docs, examples READMEs, frontend | Not started |
+| 7. Media: the content of attachments | Not started. Added to the plan on 2026-11-28 (section 7); the source still names attachments and reads none |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -70,6 +71,13 @@ Decisions the owner made (2026-11-27):
 3. **Assistant**: the owner can use `@cognee` in any chat; other people only in chats the
    owner allows and only after linking their own cognee account.
 4. **First sync** starts as soon as pairing completes (no review step first).
+
+Added on 2026-11-28:
+
+5. **Media**: the sync reads the content of attachments of all kinds (documents, images,
+   voice notes and other audio, video), not only their names.
+6. **Media window**: media is downloaded only for messages of the last 48 hours by default,
+   and the number of hours is a setting.
 
 Read first:
 
@@ -156,6 +164,7 @@ by a user.
 | `WHATSAPP_WEBHOOK_URL` | `…/api/v1/integrations/whatsapp/events`, as WAHA reaches it |
 | `WHATSAPP_WEBHOOK_HMAC_KEY` | One secret for every session's webhook signature |
 | `WHATSAPP_FRONTEND_BASE_URL` | Where the pairing page lives |
+| `WHATSAPP_MEDIA_MAX_AGE_HOURS` | How old a message may be for its media to be downloaded. Default 48; `0` downloads none (section 7) |
 
 `WhatsAppSettings` (prefix `WHATSAPP_`; WAHA's own variables are `WHATSAPP_API_KEY`,
 `WHATSAPP_HOOK_*`, so nothing collides). `outbound.py` and `docs/runtime-configuration.md`
@@ -176,7 +185,8 @@ build_whatsapp_service(base_url, api_key) -> WahaClient      # host and SDK buil
 
 - `WahaClient`: synchronous `httpx` (no redirects, the request carries the key), API key in
   `X-Api-Key`, `dlt_utils.with_retries`, typed errors that name the route and status, never
-  the key, a chat id or a body. Every read sends `downloadMedia=false`.
+  the key, a chat id or a body. Every read of the walk sends `downloadMedia=false`; media
+  is fetched one message at a time (section 7).
 - **One resource per account**, as Telegram: `primary_key="id"`,
   `write_disposition="merge"`, `_deleted` hard-delete column,
   `cognee_document_source="whatsapp"`, `cognee_pipeline_scope=resource_name`,
@@ -207,8 +217,9 @@ a tombstone.
 
 Left out of the text: status, newsletter and broadcast chats; system messages; reactions and
 poll votes; messages that open with `@cognee` and Cognee's own replies (they open with a
-fixed marker line, see 5). Media is named, never downloaded. Authors: the account's own name
-for `fromMe`, else the contact's saved name, else its push name, else `+<phone>`; names come
+fixed marker line, see 5). Media is named by the walk; its content is read by the media
+step (section 7; until that step is built, media is named and never downloaded). Authors:
+the account's own name for `fromMe`, else the contact's saved name, else its push name, else `+<phone>`; names come
 from two bulk reads per rendering run (`GET /api/contacts/all`,
 `GET /api/{session}/groups?exclude=participants`; the client normalises the two engines'
 shapes). The chat name is only in the structure.
@@ -384,6 +395,130 @@ mechanisms are translated:
   privacy, the scheduler being opt-in), `examples/guides/whatsapp.py`, `examples/README.md`,
   `examples/integrations/README.md`.
 
+### 7. Media
+
+Decided by the owner on 2026-11-28: the sync reads what attachments contain, for every
+kind, and only for messages at most `WHATSAPP_MEDIA_MAX_AGE_HOURS` old (default 48). Not
+built yet. Nothing here was run against a live WAHA; the open points are spike items 10 to
+14.
+
+Facts it rests on (read in WAHA `c42f68ab` and in cognee):
+
+- `GET /api/{session}/chats/{chatId}/messages/{messageId}?downloadMedia=true` makes WAHA
+  fetch the file through the engine (five tries), store it and answer with
+  `media: {url, mimetype, filename, error}`. The open-source build has the storages `LOCAL`
+  (default), `POSTGRESQL` and `S3`. The first two serve files under `/api/files/…`, which
+  needs the API key. A local file is deleted after `WHATSAPP_FILES_LIFETIME` seconds
+  (default 180).
+- NOWEB treats 403, 404, 408, 410, 412 and 418 as final: WhatsApp's servers no longer have
+  the file, or the phone did not upload it again when asked.
+- By default WAHA also downloads the media of each incoming message for its webhooks
+  (`WHATSAPP_DOWNLOAD_MEDIA`, `WAHA_EVENTS_DOWNLOAD_MEDIA`), and checks whether a file is
+  already stored before downloading it again.
+- A cognee document row is text. The Google Drive connector downloads a file to a
+  temporary directory and converts it with the loader engine `add()` uses
+  (`engine.load_file(path, persist=False)`, run with `asyncio.run` on dlt's worker thread);
+  PDFs go through pypdf, Office files need the `docling` or `unstructured` extra.
+- cognee's image loader describes an image with the vision model, the audio loader
+  transcribes, the video loader transcribes the audio track (ffmpeg extracts it when it is
+  installed). All three call `require_llm_for_media` and raise `LLMAPIKeyNotSetError`
+  without a usable LLM: there is no local path for them.
+
+**The window.** `WHATSAPP_MEDIA_MAX_AGE_HOURS` in `WhatsAppSettings` (integer, default 48),
+passed to the source as `media_max_age_hours` (the SDK default is the same constant). A
+message is in the window when it is younger than that at the moment the run reaches its
+media. `0` puts no message in the window, so nothing is downloaded; there are no other
+special values. Whether a message's media is still to be read is computed on every run (in
+the window, and no outcome stored), never stored, so raising the setting later picks up
+older media on the next run.
+
+**Where the text goes**, by mimetype:
+
+| Kind | Converted by | Where |
+|---|---|---|
+| `image/*` | vision model | In the day's document, under the message |
+| `audio/*` (voice notes too) | transcription | In the day's document, under the message |
+| `video/*` | transcription of the audio track | In the day's document, under the message |
+| Anything else (PDF, Office, text, …) | pypdf, the loader engine, or UTF-8 | A document of its own |
+
+Two places because a voice note or a picture is part of what was said, while a file is a
+document and can be long: a day's document is ingested again whole whenever a message is
+added to that day, so a long file inside it would go through the LLM again on every change
+of the day.
+
+- In the day's document: `Attached image, described: <text>`, `Attached audio, transcribed:
+  <text>`, `Attached video, transcribed: <text>`. `Attached: <file name or kind>` stays for
+  media without text. These lines are part of `content`, so they are fixed before release.
+- A file's own row: `id` `<chat id>:file:<message key>`; `title` `<file name> — <author>,
+  <day>`; `content` `<file name>, sent by <author> on <day> at <time> UTC`, a blank line,
+  the text; `url` NULL; `messages` the one message's record; the chat's node set and
+  structure. The day's document keeps `Attached: <file name>`. The row is a tombstone when
+  the message is in `excluded_messages` or the chat is excluded (`_Staging.chat_rows` already
+  matches it by the chat prefix).
+- Stickers are named and not described (my choice: each would cost a vision call and say
+  little). To confirm with the owner; telling a sticker from an image is spike item 13.
+
+**The outcome is stored with the message**, in its record in the `messages` column
+(`media: {"state", "text"?}`), and `merge_day` carries it over to the record read now, so a
+file is never fetched twice:
+
+| State | Meaning |
+|---|---|
+| `text` | Converted; the text is in the record |
+| `file` | Converted; the text is in the file's own row |
+| `gone` | WAHA answered with `media.error` or without a URL |
+| `unreadable` | Downloaded, and the loader could not read it (damaged, password protected, no audio track). Only errors known to mean that are final; any other is tried again |
+
+Not stored, counted, and tried again on a later run while the message is in the window:
+
+- `skipped_media_needs_llm`: an image, audio or video with no usable LLM (`llm_available()`,
+  asked before anything is downloaded). Files are still converted.
+- `skipped_media_no_loader`: no loader for the type in this install (asked before the
+  download, as Drive's `_loader_registered`).
+- `failed_media_unavailable`: the WAHA request itself failed (a 5xx, a timeout).
+- `failed_media_conversion`: the LLM call failed (rate limit, provider error).
+- `failed_media_location`: the URL is not under `/api/files/` on the WAHA server.
+
+**The run.** Each row is still yielded at most once per run.
+
+1. The text pass as it is. A day with media still to be read is held instead of emitted
+   when the walk passes it.
+2. After the walk, with what is left of `MAX_RUN_SECONDS`: the held days newest first, and
+   in each its media one at a time: the message call with `downloadMedia=true`, the
+   download, the conversion, the outcome. A day is emitted when its media are settled, with
+   the file rows of that day.
+3. When the budget runs out, or the walk itself was cut, the held days are emitted as they
+   stand (text and names) and their media stay to be read. The source counts
+   `media_pending` and `media_done`; the host asks for one more run at once when media are
+   pending and this run settled at least one, as it does for a cut walk.
+
+**The download.**
+
+- Only from the configured WAHA server: the path of `media.url` is requested on
+  `WHATSAPP_WAHA_URL` with the key, and its host is ignored. A path outside `/api/files/`
+  is `failed_media_location`; S3 storage that WAHA does not serve itself is not supported
+  (spike item 12).
+- No redirect followed. Streamed to a file in a temporary directory that is removed after
+  the conversion, never held in memory. No size cap: a provider's own limit shows as that
+  file's failure.
+- The loader picks its parser by extension: the file name's, else the mimetype's.
+- One at a time, with `MEDIA_INTERVAL_SECONDS` (1.0, an estimate, not a measured value)
+  between message calls that download, because each makes the linked device fetch from
+  WhatsApp. The wait goes through the client's `sleep`.
+
+**Code.** Pure functions for the rules (`media_kind`, `pending_media`, `with_outcome`,
+`file_row`, `file_extension`); the client gains the message call and `download`; the walker
+holds and settles. The file-to-text helpers the Drive connector has
+(`_load_with_loader_engine`, `_read_pdf`, `_loader_registered`, `LoaderUnavailableError`)
+are private to `google_drive.py` and independent of Drive: move them to a module both
+import, unless Drive has a second live copy in `cognee-connectors` (then copy, as for
+Slack, and say so in the PR). The host passes the setting, adds the counters to
+`degraded_reasons` and applies the rerun rule; `.env.template`, `whatsapp.md` and
+`fake_waha.py` (message by id, files) follow.
+
+**Not part of this step.** Events do not carry media into memory: the sync is the only
+path. `@cognee remember` on a message with media remembers its text.
+
 ## Files
 
 New:
@@ -478,6 +613,21 @@ docker run -d --name waha-spike -p 127.0.0.1:3055:3000 \
    confirm the `paired_at` boundary is enough.
 9. Session creation with webhooks in one call; `session.status` sequence on phone logout.
 
+For media (section 7):
+
+10. Does `messages/{id}?downloadMedia=true` download the media of a message that came with
+    history, not live; what `media` holds on success and on failure (the shape of `error`),
+    on NOWEB and on GOWS.
+11. Does WAHA's download at event time make the later call find the file stored; should
+    `WAHA_EVENTS_DOWNLOAD_MEDIA=false` be recommended to operators.
+12. The host and path of `media.url` under `LOCAL`, `POSTGRESQL` and `S3` (with and without
+    `WAHA_S3_PROXY_FILES`), and that the file is served with the key.
+13. Types: a voice note's mimetype (`audio/ogg; codecs=opus`) and whether cognee's audio
+    loader and the transcription provider take it; how a sticker, a GIF, a view-once message
+    and a file with a caption look (`hasMedia`, mimetype, `_data`).
+14. Whether one second between downloads is enough of a pace for a first sync with some
+    tens of media.
+
 ## Order of work
 
 One branch from `dev` (`feature/<LINEAR-KEY>-whatsapp-connector`: the PR check needs a
@@ -491,6 +641,8 @@ Linear key), one commit per step, each step green before the next:
 4. Events: verifier, routing, revokes, session status; remembered copies.
 5. Assistant: commands, answers, ratings, member link.
 6. Docs, `.env.template`, examples; frontend once its home is settled.
+7. Media (section 7). It needs only steps 1 to 3, so it can be built before step 4; the
+   docs of step 6 cover it.
 
 ## Verification
 
@@ -501,6 +653,13 @@ Linear key), one commit per step, each step green before the next:
   edit lands; a revoked id leaves its day; **a store that lost messages or was reset deletes
   nothing**; a late old message is added; an excluded chat is tombstoned; cut and resume;
   a renamed contact emits nothing; the key is in no error.
+- Media, same two ways: an image, a voice note and a video add their line to the day; a PDF
+  becomes its own row; a message older than the window is named only, and `0` downloads
+  nothing; a settled file is not requested again on the next run; `gone` and `unreadable`
+  are final and a failed request is tried again; without an LLM a file is converted and an
+  image is counted and left; a cut budget emits the held days and counts what is pending;
+  a revoked message tombstones its file row; the download goes to the configured host
+  whatever host the URL names, and follows no redirect.
 - Integration, mocked LLM: `pytest cognee/tests/integration/tasks/connectors/ -k whatsapp`.
 - Contracts: `test_ingestion_contract.py`, `test_outbound_redirects.py`,
   `test_app_registration.py`, `cognee/tests/journeys/test_http_api_journey.py`.
@@ -519,6 +678,15 @@ Linear key), one commit per step, each step green before the next:
 - With decisions 2 and 4, every private chat, including other people's messages, goes to
   the configured LLM and embedding providers as soon as the QR is scanned. Excluding a chat
   afterwards removes its documents, not the fact that its text was processed.
+- With decision 5, other people's photos, voice notes, videos and files of the last 48
+  hours go to the LLM provider (vision and transcription), not only their text, and each
+  image and each recording is an LLM call. Without an LLM only files are read.
+- With decision 6, media older than the window when a sync reaches it is never read. A
+  connection that syncs less often than the window (no sync policy, or a long interval)
+  misses most media; raising `WHATSAPP_MEDIA_MAX_AGE_HOURS` picks older media up on the
+  next run, as far as WhatsApp still has the files.
+- Every media download is a request to WhatsApp from the linked device, unlike the text
+  reads, which only reach WAHA's store.
 - A message deleted in WhatsApp while cognee or WAHA was not receiving events stays in
   memory until someone forgets it.
 - `WHATSAPP_WAHA_API_KEY` is an admin key over every session on that WAHA server, and one
