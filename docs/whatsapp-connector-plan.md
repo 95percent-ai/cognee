@@ -1,8 +1,10 @@
 # WhatsApp connector for cognee, through WAHA
 
 Handover plan. Written 2026-11-27 from reading cognee `dev` at `6298c9e10` and WAHA `core` at
-`c42f68ab` (version 2026.10.1). Nothing was run against a live WAHA. What reading the code
-could not settle is under "Spike first" and must be answered before the frozen names ship.
+`c42f68ab` (version 2026.10.1), before anything ran against a live WAHA; corrected since from
+a local WAHA without an account (2026-11-27) and with the owner's paired account
+(2026-11-29). What is still unsettled is under "Spike first" and must be answered before the
+frozen names ship.
 
 ## Status
 
@@ -12,14 +14,14 @@ into the PR title).
 
 | Step | State |
 |---|---|
-| 0. Spike against a live WAHA | The part that needs no account is done ("Checked on 2026-11-27 without an account"). The rest needs a WhatsApp account to pair, which only the owner can provide |
+| 0. Spike against a live WAHA | The part that needs no account is done ("Checked on 2026-11-27 without an account"). On 2026-11-29 the owner paired a real account on NOWEB and sent test traffic: what it settled is under "Checked on 2026-11-29 with a paired account". GOWS, re-pairing, logout and sending are still open |
 | 1. Source, client, fake, unit tests, `whatsapp.md`, SDK example | Done, against the in-memory WAHA only |
 | 2. `_PROVIDERS`, sync, integration tests | Done: the `_PROVIDERS` entry, the pinned table name, the integration tests (real `add` + `cognify`, mocked LLM), and `whatsapp/sync.py` with `whatsapp_settings.py` |
 | 3. Pairing, adapter, chat exclusion routes | Done: `waha.py`, `pairing.py`, `adapter.py`, `chats.py`, `/api/v1/whatsapp/{pairing,chats}`, registration, routes snapshot, `.env.template`. Completing a pairing (a session reaching `WORKING`) is tested against stand-ins only |
 | 4. Events: verifier, routing, revokes; remembered copies | Not started. The adapter has no `webhook_verifier` yet, so `/api/v1/integrations/whatsapp/events` answers 404 |
 | 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
 | 6. Docs, examples READMEs, frontend | Not started |
-| 7. Media: the content of attachments | Not started. Added to the plan on 2026-11-28 (section 7); the source still names attachments and reads none |
+| 7. Media: the content of attachments | Not started. Added to the plan on 2026-11-28 (section 7) and changed on 2026-11-29 (see "Changes to section 7"). It needs two things outside the connector first: xAI as an LLM provider and a video loader option that describes a middle frame |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -50,6 +52,37 @@ pending under "Pending verification".
 - **Pure steps are functions.** The owner asked for functional patterns where they fit
   (2026-11-27): `to_record`, `merge_day` and `render_row` take values and return values,
   and the walker class only reads, buffers and yields. Keep that split in the host code.
+- **Ids live in `whatsapp_ids.py`** (2026-11-29, after the paired account showed `@lid`
+  chats). WAHA learns the number behind a LID after the fact, so a chat, a sender and an
+  exclusion are keyed by the number once it is known and by the LID until then. The
+  `LidDirectory` is filled from WAHA's LID list and from each NOWEB message's own key
+  (`_data.key.remoteJidAlt`, `participantAlt`); a run that knows the number of a LID it
+  stored rows under moves them (the LID's row is deleted, its messages merge into the
+  number's row of that day, counted as `moved`). Names resolve under either id: WAHA lists
+  a contact it knows only by LID under the LID. The chat list of the integration keys chats
+  the same way, so an exclusion saved from it matches the sync.
+
+### Owner's decisions of 2026-11-29
+
+1. Attachments are read with **xAI**: `grok-4.7` with low reasoning for extraction and
+   images ("I do not care it is expensive"), `grok-voice-transcribe-2.0` for speech.
+2. Embeddings come from OpenRouter's `qwen/qwen3-embedding-8b` (xAI has none).
+3. Stickers are described like images.
+4. A video is read with local ffmpeg: a frame from the middle is described, the whole audio
+   track is transcribed.
+5. Durable local copies of test media, and no repeated downloads through WAHA: "for
+   repeated redownloads the facebook can ban me".
+
+### Changes to section 7 (2026-11-29)
+
+| Section 7 said | Now |
+|---|---|
+| Stickers are named only | Stickers are images |
+| `Attached video, transcribed: …` | `Attached video: <the video loader's labelled text>`: with the new loader option `describe_frame`, `Middle frame (HH:MM:SS): …` and `Audio transcript: …`, each when its stream exists |
+| Drive's helpers: copy them if `cognee-connectors` has a second copy | It has one, and it already diverged; the helpers **move** into `cognee/tasks/ingestion/connectors/file_text.py`, imported by Drive and WhatsApp. A copy would be a third in-tree reader, and the packaged copy cannot import in-tree code anyway |
+| The loader's extension: the file name's, else the mimetype's | For image, audio and video an explicit mimetype table (`audio/ogg` → `.ogg`): the pre-download loader check goes by extension, and WAHA stores a voice note as `.oga`, which no loader lists |
+| `failed_media_conversion` covers "the LLM call failed" | Also a loader failure and a provider's 400: tried again within the window, never stored as `unreadable`, because a 400 can be a configuration error |
+| One second between downloads | Kept, and the docs tell operators to set `WHATSAPP_FILES_LIFETIME` to at least the media window, so a retry reads WAHA's stored copy and WhatsApp is asked for each file once |
 
 ## Context
 
@@ -597,34 +630,84 @@ docker run -d --name waha-spike -p 127.0.0.1:3055:3000 \
     -v <dir>:/app/.sessions devlikeapro/waha:noweb
 ```
 
-### Still open: needs a paired account
+### Checked on 2026-11-29 with a paired account
+
+The owner's business phone, paired with `devlikeapro/waha:noweb` 2026.10.1 (NOWEB, store on,
+`fullSync`), a webhook recorder beside it, then a direct chat from a second phone: a text, a
+photo with a caption, a PDF, a looping clip, a voice note and a short video. NOWEB only.
+
+- **Pairing.** The first QR code lives 60 s, five more 20 s each; after the sixth the
+  session is `FAILED` (about 2 min 40 s) and `POST /api/sessions/{s}/restart` starts a new
+  round. On a scan WAHA reports `STARTING`, then `WORKING` twice, 0.4 s apart. Every webhook
+  carried a valid `X-Webhook-Hmac`.
+- **History.** The account had almost none: the `RECENT` history chunk had 8 messages and
+  "0 real messages", the `FULL` chunk was empty. The `fullSync` setting does not bring back
+  what WhatsApp does not offer a new linked device.
+- **Item 4, chat ids.** `chats/all/messages` names a chat by `@lid` when WhatsApp does, in
+  `from` and in the id (`false_<n>@lid_<key>`), and `to` is null. The message's
+  own key has the number: `_data.key.remoteJidAlt` = `<number>@s.whatsapp.net`.
+  `GET /api/{s}/lids/{lid}` and `GET /api/{s}/lids/pn/{number}` both resolve it at once, and
+  `chats/{number}/messages` and `chats/{lid}/messages` return the same rows. `GET /chats`
+  lists the same chat under the number (`@s.whatsapp.net`), sometimes with `accountLid`.
+  So the chat id rule is "number once known, LID until then" (now in `whatsapp_ids.py`).
+- **Item 5, names.** `GET /api/contacts/all` on NOWEB: `id`, `lid`, `name`, `phoneNumber`
+  for saved contacts; a person who wrote first and is not saved is listed **under the LID**
+  as `{id: <lid>, pushname: "…"}`. The push name is also in each message as
+  `_data.pushName`. `GET /groups` answers an object keyed by id (no groups on this account).
+- **Item 6, part.** `me` is `{id: <number>@c.us, pushName, lid}`. After pairing, two
+  `message.any` events arrive from the account's own LID with `protocolMessage`: the self
+  chat is named by the account's LID.
+- **Left out of documents**, now seen live: WhatsApp's own business chat is `0@c.us`
+  (`/chats`: `0@s.whatsapp.net`, "WhatsApp Business"), with `interactiveMessage` rows and no
+  body; a `placeholderMessage` (a message the linked device could not get) has no body;
+  protocol messages have no body. The rule "no text and no file is not content" covers all
+  three.
+- **Item 1, part.** The timestamp walk and an offset walk returned the same ids; too few
+  messages to see an empty page before the end.
+- **Items 10 to 13, media (NOWEB).**
+  - Each `message.any` with media carries `media: {url, filename, mimetype}`: WAHA downloads
+    the file at event time. `url` names the container's own host,
+    `http://localhost:3000/api/files/<session>/<message key>.<ext>`, so only its path is
+    usable from cognee. The file is served with the key (401 without) and is gone after
+    about 3 minutes (`WHATSAPP_FILES_LIFETIME`, 180 s).
+  - `GET /api/{s}/chats/{chat}/messages/{id}?downloadMedia=true` downloads it again after
+    that (0.05 s for a 13 KB voice note) and answers with a fresh `url`; with
+    `downloadMedia=false` the answer keeps `mimetype` and `filename`, with `url: null`.
+  - Kinds as WhatsApp sent them: photo `image/jpeg` (`imageMessage`, the caption is the
+    body); PDF `application/pdf` with its original `filename` (Cyrillic,
+    kept as sent) and `pageCount`; voice note `audio/ogg; codecs=opus`, `ptt: true`, stored as `.oga`; video
+    `video/mp4` with an AAC track; the clip the owner sent as a sticker arrived as
+    `video/mp4` with `gifPlayback: true` and **no audio stream**.
+  - Transcription pretest: xAI's `grok-voice-transcribe-2.0` took the `.oga` file as it is
+    (0.4 s, $0.00016) and cognee's `AudioLoader` picked it; cognee's `VideoLoader` raised on
+    the clip with no audio and spent 7 s on the video because its segment request is refused
+    for xAI and retried.
+- Not checked: history media (the account had none), a failure's `media.error`, `S3` and
+  `POSTGRESQL` storage, stickers proper, view-once messages.
+
+### Still open
 
 1. Paging: can `chats/all/messages` return an empty page before the end (rows are filtered
    after paging; GOWS drops reactions and protocol messages at read time)? Fix the page rule.
 2. Cost of a full pass on NOWEB and on GOWS for a large account (requests, seconds, bytes),
    and the cognee-side cost of a sync with tens of thousands of rows in one table.
 3. GOWS: are edits visible on read-back; what a revoked message looks like in its store.
-4. `all`: which chat kinds come back; when `from` / `participant` are `@lid`; how reliably
-   `GET /lids/{lid}` resolves them. This fixes the chat id rule.
-5. Contact and group name fields per engine; where a push name is in `_data`.
-6. `me.id` after re-pairing the same number; the self chat's id.
+4. GOWS: chat ids and where a message states the other form of its ids. (NOWEB: settled.)
+5. Group name fields per engine; contact fields on GOWS. (NOWEB contacts: settled.)
+6. `me.id` after re-pairing the same number. (The self chat: the account's LID.)
 7. Whether a supplied message `id` is honoured on send and is the id a reaction event names.
 8. What `message.any` delivers after a reconnect or re-pair (old messages replayed?), to
    confirm the `paired_at` boundary is enough.
 9. Session creation with webhooks in one call; `session.status` sequence on phone logout.
 
-For media (section 7):
+For media (section 7), what is left after 2026-11-29:
 
-10. Does `messages/{id}?downloadMedia=true` download the media of a message that came with
-    history, not live; what `media` holds on success and on failure (the shape of `error`),
-    on NOWEB and on GOWS.
-11. Does WAHA's download at event time make the later call find the file stored; should
-    `WAHA_EVENTS_DOWNLOAD_MEDIA=false` be recommended to operators.
-12. The host and path of `media.url` under `LOCAL`, `POSTGRESQL` and `S3` (with and without
-    `WAHA_S3_PROXY_FILES`), and that the file is served with the key.
-13. Types: a voice note's mimetype (`audio/ogg; codecs=opus`) and whether cognee's audio
-    loader and the transcription provider take it; how a sticker, a GIF, a view-once message
-    and a file with a caption look (`hasMedia`, mimetype, `_data`).
+10. The media of a message that came with history; the shape of `media.error`; GOWS.
+11. Whether a stored file is reused once `WHATSAPP_FILES_LIFETIME` is raised (the event-time
+    download is confirmed).
+12. `POSTGRESQL` and `S3` storage (`LOCAL` is confirmed: the host is WAHA's own, the path is
+    `/api/files/…`, served with the key).
+13. A sticker proper (`image/webp`?) and a view-once message.
 14. Whether one second between downloads is enough of a pace for a first sync with some
     tens of media.
 
