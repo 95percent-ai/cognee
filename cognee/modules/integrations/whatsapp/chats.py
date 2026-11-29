@@ -17,7 +17,7 @@ from cognee.modules.integrations.whatsapp.sync import (
     session_of,
     start_sync,
 )
-from cognee.tasks.ingestion.connectors.whatsapp import chat_kind, normalize_jid
+from cognee.tasks.ingestion.connectors.whatsapp_ids import chat_kind, normalize_jid
 
 
 def invalid_chat_ids(chat_ids: list[str]) -> list[str]:

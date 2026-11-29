@@ -14,6 +14,7 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     WahaSessionError,
     WahaUnavailableError,
 )
+from cognee.tasks.ingestion.connectors.whatsapp_ids import LidDirectory
 
 ACCOUNT = "12025550100@c.us"
 ANA = "12025550101@c.us"
@@ -73,6 +74,25 @@ def test_the_chat_list_names_people_and_groups_and_leaves_the_rest_out():
         {"id": TEAM, "name": "Launch team", "kind": "group"},
         {"id": "12025550109@c.us", "name": "+12025550109", "kind": "direct"},
         {"id": ACCOUNT, "name": "Oli Owner", "kind": "direct"},
+    ]
+
+
+def test_a_chat_listed_under_its_lid_is_listed_under_its_number_and_named_by_either():
+    """WAHA lists a chat under whichever id WhatsApp used, and a contact it knows only by
+    LID under the LID; the list keys a chat the way the sync does."""
+    listed = waha.listed_chats(
+        [{"id": "100000000000001@lid"}, {"id": "12025550109@s.whatsapp.net"}, {"id": "9@lid"}],
+        account_id=ACCOUNT,
+        own_name="",
+        contacts={"100000000000001@lid": "ana_l"},
+        groups={},
+        lids=LidDirectory(
+            {"100000000000001@lid": "12025550109@c.us"}  # the same chat, listed twice
+        ),
+    )
+    assert listed == [
+        {"id": "12025550109@c.us", "name": "ana_l", "kind": "direct"},
+        {"id": "9@lid", "name": "9@lid", "kind": "direct"},
     ]
 
 
@@ -219,7 +239,7 @@ async def test_an_unconfigured_server_is_named_before_any_request(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_syncable_chats_are_read_in_pages_and_named(server, monkeypatch):
     monkeypatch.setattr(waha, "_PAGE", 2)
-    chats = [{"id": ANA}, {"id": TEAM}, {"id": "status@broadcast"}]
+    chats = [{"id": "777@lid"}, {"id": TEAM}, {"id": "status@broadcast"}]
 
     async def paged(request):
         offset, limit = int(request.query["offset"]), int(request.query["limit"])
@@ -234,6 +254,9 @@ async def test_the_syncable_chats_are_read_in_pages_and_named(server, monkeypatc
     server.handlers["GET", "/api/contacts/all"] = contacts
     server.handlers["GET", "/api/cognee_abc/groups"] = web.json_response(
         {TEAM: {"id": TEAM, "subject": "Launch team"}}
+    )
+    server.handlers["GET", "/api/cognee_abc/lids"] = web.json_response(
+        [{"lid": "777@lid", "pn": ANA}]
     )
     listed = await waha.syncable_chats("cognee_abc", account_id=ACCOUNT, own_name="Oli")
     assert listed == [

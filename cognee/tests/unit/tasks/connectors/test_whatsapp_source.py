@@ -29,10 +29,12 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     merge_day,
     message_key,
     normalize_jid,
+    parse_messages,
     render_row,
     to_record,
     whatsapp_source,
 )
+from cognee.tasks.ingestion.connectors.whatsapp_ids import LidDirectory
 from cognee.tasks.ingestion.dlt_utils import DOCUMENT_COLUMN_HINTS
 from cognee.tests.unit.tasks.connectors.fake_waha import (
     ACCOUNT,
@@ -101,7 +103,15 @@ def _account(**kwargs) -> FakeWaha:
 
 def _stats() -> dict[str, int]:
     """The counters the resource starts every run with."""
-    return {"scanned": 0, "emitted": 0, "skipped": 0, "deleted": 0, "failed": 0, "requests": 0}
+    return {
+        "scanned": 0,
+        "emitted": 0,
+        "skipped": 0,
+        "deleted": 0,
+        "moved": 0,
+        "failed": 0,
+        "requests": 0,
+    }
 
 
 def run(fake, state, staging, **kwargs):
@@ -150,6 +160,7 @@ def test_first_pass_renders_one_document_per_chat_and_day():
         "emitted": 3,
         "skipped": 0,
         "deleted": 0,
+        "moved": 0,
         "failed": 0,
         # the session; the page of messages, the page that only repeats its last second,
         # the empty page below it; contacts, groups
@@ -267,6 +278,127 @@ def test_an_account_without_lids_never_asks_for_them():
     assert fake.requests(LIDS_ROUTE) == []
 
 
+# --- LIDs whose number WAHA learns after the fact ---
+
+LID = "777@lid"
+
+
+def test_a_message_that_states_its_number_is_keyed_by_it_before_waha_lists_the_lid():
+    """The live case: WAHA's LID list did not have the chat yet, the message's key did, and
+    the contact list knew the person only by LID."""
+    fake = FakeWaha()
+    fake.add_contact(LID, pushname="ana_l")
+    fake.send(LID, "H1", at(0), "Hello", chat_alt=ANA)
+    rows, _ = run(fake, {}, FakeStaging())
+    assert [row["id"] for row in rows] == [day_id(ANA, 0)]
+    assert rows[0]["content"] == "[2026-11-05 10:00 UTC] ana_l: Hello"
+    assert len(fake.requests(LIDS_ROUTE)) == 1
+
+
+def test_a_chat_stored_under_its_lid_moves_to_its_number_once_it_is_known():
+    fake = FakeWaha()
+    fake.add_contact(ANA, name="Ana Lee")
+    fake.send(LID, "A1", at(0), "before the number was known")
+    fake, state, staging = synced(fake)
+    assert list(staging.stored) == [day_id(LID, 0)]
+
+    fake.add_lid(LID, ANA)
+    fake.send(LID, "A2", at(0, 1), "after")
+    rows, stats = run(fake, state, staging)
+    assert rows[0] == {"id": day_id(LID, 0), "_deleted": True}
+    assert [row["id"] for row in rows[1:]] == [day_id(ANA, 0)]
+    assert list(staging.stored) == [day_id(ANA, 0)]
+    assert staging.content[day_id(ANA, 0)] == (
+        "[2026-11-05 10:00 UTC] Ana Lee: before the number was known\n\n"
+        "[2026-11-05 10:01 UTC] Ana Lee: after"
+    )
+    assert stats["moved"] == 1 and stats["deleted"] == 0
+
+    rows, stats = run(fake, state, staging)
+    assert rows == [] and stats["moved"] == 0
+
+
+def test_a_lid_row_whose_day_waha_no_longer_shows_is_moved_too():
+    fake = FakeWaha()
+    fake.send(LID, "A1", at(0), "kept")
+    fake, state, staging = synced(fake)
+    fake.reset_store()  # re-paired: the store starts empty
+    fake.add_lid(LID, ANA)
+    rows, stats = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [day_id(LID, 0), day_id(ANA, 0)]
+    assert [m["id"] for m in json.loads(staging.stored[day_id(ANA, 0)])] == ["A1"]
+    assert stats["moved"] == 1
+
+
+def test_a_message_stored_under_both_ids_is_one_message():
+    fake = FakeWaha()
+    lid_copy = fake.send(LID, "A1", at(0), "hello")
+    fake, state, staging = synced(fake)
+    # WAHA now has the same message under the number, and the number of the LID.
+    fake.revoke(lid_copy)
+    fake.send(ANA, "A1", at(0), "hello")
+    fake.add_lid(LID, ANA)
+    run(fake, state, staging)
+    assert list(staging.stored) == [day_id(ANA, 0)]
+    assert [m["id"] for m in json.loads(staging.stored[day_id(ANA, 0)])] == ["A1"]
+
+
+def test_a_number_learned_later_in_the_same_run_keys_the_whole_day():
+    """The walk reads newest first: the newer message is buffered under the LID before the
+    older one states the number."""
+    fake = FakeWaha()
+    fake.send(LID, "A2", at(0, 5), "newer, no number")
+    fake.send(LID, "A1", at(0, 1), "older, with the number", chat_alt=ANA)
+    rows, stats = run(fake, {}, FakeStaging())
+    assert [row["id"] for row in rows] == [day_id(ANA, 0)]
+    assert [m["id"] for m in json.loads(rows[0]["messages"])] == ["A1", "A2"]
+    assert stats["moved"] == 0
+
+
+def test_a_group_member_stored_by_lid_is_named_once_the_number_is_known():
+    fake = FakeWaha()
+    fake.add_contact(ANA, name="Ana Lee")
+    fake.send(TEAM, "G1", at(0), "hi", sender=LID)
+    fake, state, staging = synced(fake)
+    assert staging.content[day_id(TEAM, 0)] == f"[2026-11-05 10:00 UTC] {LID}: hi"
+    fake.add_lid(LID, ANA)
+    rows, _ = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [day_id(TEAM, 0)]
+    assert json.loads(rows[0]["messages"])[0]["from"] == ANA
+    assert rows[0]["content"] == "[2026-11-05 10:00 UTC] Ana Lee: hi"
+
+
+def test_excluding_the_number_removes_the_rows_stored_under_its_lid():
+    fake = FakeWaha()
+    fake.send(LID, "A1", at(0), "before")
+    fake, state, staging = synced(fake)
+    fake.add_lid(LID, ANA)
+    fake.send(LID, "A2", at(1), "after")
+    rows, stats = run(fake, state, staging, excluded_chats={ANA})
+    assert rows == [{"id": day_id(LID, 0), "_deleted": True}]
+    assert staging.stored == {} and stats["deleted"] == 1
+
+
+def test_excluding_the_lid_keeps_the_chat_out_under_its_number():
+    fake = FakeWaha()
+    fake.add_lid(LID, ANA)
+    fake.send(ANA, "A1", at(0), "under the number")
+    fake.send(LID, "A2", at(0, 1), "under the lid")
+    assert run(fake, {}, FakeStaging(), excluded_chats={LID})[0] == []
+
+
+def test_a_message_excluded_under_the_lid_leaves_the_numbers_day():
+    fake = FakeWaha()
+    fake.add_lid(LID, ANA)
+    fake.send(LID, "A1", at(0), "revoked later")
+    fake.send(LID, "A2", at(0, 1), "kept")
+    fake, state, staging = synced(fake)
+    marked = {LID}
+    run(fake, state, staging, excluded_messages={LID: ["A1"]}, changed_chats=marked)
+    assert [m["id"] for m in json.loads(staging.stored[day_id(ANA, 0)])] == ["A2"]
+    assert marked == set()
+
+
 # --- the pure steps ---
 
 
@@ -275,7 +407,7 @@ def _record(key: str, minute: int, text: str = "text", sender: str = ANA) -> dic
 
 
 def test_merge_day_keeps_what_is_only_stored_and_takes_the_newer_read():
-    stored = json.dumps([_record("A1", 1, "old"), _record("A2", 2)])
+    stored = [_record("A1", 1, "old"), _record("A2", 2)]
     read = {"A1": _record("A1", 1, "edited"), "A3": _record("A3", 0)}
     merged, changed = merge_day(stored, read, frozenset())
     assert [(m["id"], m["text"]) for m in merged] == [
@@ -287,22 +419,38 @@ def test_merge_day_keeps_what_is_only_stored_and_takes_the_newer_read():
 
 
 def test_merge_day_reports_no_change_for_the_same_messages_in_any_order():
-    stored = json.dumps([_record("A1", 1), _record("A2", 2)])
+    stored = [_record("A1", 1), _record("A2", 2)]
     read = {"A2": _record("A2", 2), "A1": _record("A1", 1)}
     assert merge_day(stored, read, frozenset()) == ([_record("A1", 1), _record("A2", 2)], False)
     assert merge_day(stored, {}, frozenset())[1] is False
-    assert merge_day(None, {}, frozenset()) == ([], False)
+    assert merge_day([], {}, frozenset()) == ([], False)
 
 
 def test_merge_day_drops_an_excluded_message_from_both_sides():
-    stored = json.dumps([_record("A1", 1), _record("A2", 2)])
+    stored = [_record("A1", 1), _record("A2", 2)]
     merged, changed = merge_day(stored, {"A3": _record("A3", 3)}, frozenset({"A1", "A3"}))
     assert [m["id"] for m in merged] == ["A2"] and changed
 
 
-def test_merge_day_refuses_a_stored_row_it_cannot_read():
+def test_merge_day_adopts_a_lid_rows_messages_and_re_keys_their_senders():
+    """The same message stored under the LID and under the number is one message."""
+    resolve = LidDirectory({"777@lid": ANA}).resolve
+    stored = [_record("A2", 2)]
+    adopted = [_record("A1", 1, sender="777@lid"), _record("A2", 2, "old", sender="777@lid")]
+    merged, changed = merge_day(stored, {}, frozenset(), adopted=adopted, resolve=resolve)
+    assert merged == [_record("A1", 1), _record("A2", 2)] and changed
+
+
+def test_merge_day_re_keys_a_quoted_sender_and_reports_it_as_a_change():
+    record = {**_record("A1", 1), "reply": {"id": "A0", "from": "777@lid", "text": "hi"}}
+    merged, changed = merge_day([record], {}, frozenset(), resolve={"777@lid": ANA}.get)
+    assert merged[0]["reply"]["from"] == ANA and changed
+
+
+def test_parse_messages_refuses_a_stored_row_it_cannot_read():
+    assert parse_messages(None) == [] and parse_messages("") == []
     with pytest.raises(WhatsAppSourceError, match="not JSON"):
-        merge_day("{not json", {}, frozenset())
+        parse_messages("{not json")
 
 
 def test_to_record_reads_a_group_member_through_the_id_mapping():
@@ -745,6 +893,20 @@ def _run(tmp_path, source) -> dict[str, str]:
     query = f'SELECT id, content FROM "{source.name}" ORDER BY id'
     with pipeline.sql_client() as sql, sql.execute_query(query) as cursor:
         return {row[0]: row[1] for row in cursor.fetchall()}
+
+
+def test_a_lid_row_is_moved_to_its_number_through_a_real_pipeline(tmp_path):
+    """The staging table finds the rows stored under a LID, and the move is one load."""
+    fake = FakeWaha()
+    fake.send("777@lid", "A1", at(0), "before")
+    fake.send("888@lid", "B1", at(0), "never resolved")
+    assert list(_run(tmp_path, _source(fake))) == [day_id("777@lid", 0), day_id("888@lid", 0)]
+    fake.add_lid("777@lid", ANA)
+    moving = _source(fake)
+    staged = _run(tmp_path, moving)
+    assert list(staged) == [day_id(ANA, 0), day_id("888@lid", 0)]
+    assert staged[day_id(ANA, 0)].endswith("+12025550101: before")
+    assert moving.cognee_sync_stats["moved"] == 1
 
 
 def test_first_sync_resync_new_message_and_forget_through_a_real_pipeline(tmp_path):

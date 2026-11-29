@@ -88,10 +88,17 @@ Every chat with a person and every group. One row per chat and UTC day:
 | `cognee_structure` | `{"ancestors": [{"kind": "whatsapp_chat", "id": <chat id>, "name": <chat name>}]}` |
 
 - A chat id is WhatsApp's own: `<phone>@c.us` for a person, `…@g.us` for a group. WhatsApp
-  sometimes names a person by an LID (`…@lid`) instead of a phone number; the connector asks
-  WAHA for the number behind it and uses that, and keeps the LID when WAHA does not know it.
+  often names a person by a LID (`…@lid`) instead of a phone number, and WAHA learns the
+  number behind a LID after the fact. The connector keys a chat, a sender and an exclusion by
+  the phone number once it is known and by the LID until then (`whatsapp_ids.py`). It learns
+  numbers from WAHA's LID list (`GET /api/{session}/lids`, read once by a run that meets a LID)
+  and from each NOWEB message, whose WhatsApp key carries the other form
+  (`_data.key.remoteJidAlt`, `participantAlt`). A run that knows the number of a LID it stored
+  rows under **moves** them: the LID's row is deleted and its messages are merged into the
+  number's row of the same day. A sender stored by LID is re-keyed when its day is read again.
 - Authors are rendered by the name saved in the account's contacts, else the name the person
-  set for themselves, else `+<phone>`; the account's own messages by its own name. A group is
+  set for themselves, under either of their ids (WAHA lists a contact it knows only by LID
+  under the LID), else `+<phone>`; the account's own messages by its own name. A group is
   named by its subject. Names are read in bulk (one contact list, one group list) by a run that
   renders at least one row.
 - The chat name is only in the structure, so renaming a chat or a contact re-cognifies nothing.
@@ -142,7 +149,8 @@ account. A run against another session of the account drops `position`.
   so the message goes even when WAHA no longer shows that day, and every later run leaves it
   out for as long as it stays in `excluded_messages`. A day left with no message is a
   tombstone and its document is removed from memory.
-- **A chat**: put it in `excluded_chats`. Its stored days are removed and it is not read.
+- **A chat**: put it in `excluded_chats`, by its number or its LID. Its stored days under
+  either id are removed and it is not read.
   Taking it out of the list syncs it again from whatever WAHA still holds.
 - `cognee.forget(data_id=...)` removes a document but not its staging row, so the next change
   to that day builds the document again (SDK-910, as for every connector).
@@ -150,7 +158,8 @@ account. A run against another session of the account drops `position`.
 ## Stats
 
 `cognee_sync_stats`: `scanned` (messages read), `emitted`, `skipped` (days read and
-unchanged), `deleted`, `failed`, `requests`, plus on a run that stopped early one of
+unchanged), `deleted`, `moved` (rows stored under a LID moved to its number), `failed`,
+`requests`, plus on a run that stopped early one of
 `failed_budget`, `failed_unavailable`, `failed_auth`, `failed_session`.
 
 Before any row was emitted an outage, a rejected key and a session that is not `WORKING` (or
@@ -168,8 +177,11 @@ pairing the session again helps.
   (with its raw engine payload, a few kilobytes each).
 - **One second cannot hold a full page.** A page of 500 messages that all share one timestamp
   stops the run (`pagination_stalled`): time is the only key WAHA pages by.
-- **A chat seen first by LID and later by phone number is two chats.** Rows stored under the
-  LID stay when WAHA later learns the number.
+- **A LID whose number is never learned stays a chat of its own**, named by the LID. A day
+  stored under a LID moves to the number by the end of the first full pass that knows it
+  (a pass cut by its budget moves the days it read, the rest on a later run).
+- **A sender stored by LID on a day WAHA no longer shows keeps the LID** in `messages`; the
+  rendered name still resolves through the LID list.
 - Messages are grouped by UTC day, not the account's local day.
 
 ## Privacy
@@ -194,14 +206,15 @@ To settle against a live WAHA with a test account, on NOWEB and on GOWS, before 
    early.
 2. The cost of a full pass on a large account.
 3. GOWS: whether an edit is visible when a message is read back.
-4. Which chat kinds `all` returns, when `from` and `participant` are LIDs, and how reliably
-   `GET /api/{session}/lids` resolves them.
-5. The contact and group name fields per engine.
+4. GOWS: where a message states the other form of its ids (NOWEB: `_data.key.*Alt`, seen
+   live on 2026-11-29, with the chat read as `…@lid`).
+5. The group name fields per engine; the contact fields on GOWS.
 
 ## Testing
 
 ```bash
 pytest cognee/tests/unit/tasks/connectors/test_whatsapp_source.py \
+       cognee/tests/unit/tasks/connectors/test_whatsapp_ids.py \
        cognee/tests/unit/tasks/connectors/test_whatsapp_client.py
 ```
 

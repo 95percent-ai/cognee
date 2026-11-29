@@ -36,7 +36,8 @@ from cognee.modules.integrations.whatsapp import waha
 from cognee.modules.integrations.whatsapp.sync import PROVIDER, SESSION_KEY, sync_whatsapp
 from cognee.modules.integrations.whatsapp.whatsapp_settings import require
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.ingestion.connectors.whatsapp import SUPPORTED_ENGINES, normalize_jid
+from cognee.tasks.ingestion.connectors.whatsapp import SUPPORTED_ENGINES
+from cognee.tasks.ingestion.connectors.whatsapp_ids import normalize_jid
 
 logger = get_logger("whatsapp_integration")
 

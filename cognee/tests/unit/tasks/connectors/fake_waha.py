@@ -55,9 +55,16 @@ class FakeWaha:
         sender: str | None = None,
         from_me: bool = False,
         hidden: bool = False,
+        chat_alt: str | None = None,
+        sender_alt: str | None = None,
         **extra: Any,
     ) -> str:
-        """Store one message; ``sender`` is the member who wrote it in a group."""
+        """Store one message; ``sender`` is the member who wrote it in a group.
+
+        ``chat_alt`` / ``sender_alt`` are the other form of the chat's / sender's id, which
+        NOWEB keeps in WhatsApp's message key (``remoteJidAlt``, ``participantAlt``), in
+        the wire form ``<number>@s.whatsapp.net``.
+        """
         full_id = f"{str(from_me).lower()}_{chat}_{key}" + (f"_{sender}" if sender else "")
         message = {
             "id": full_id,
@@ -70,6 +77,13 @@ class FakeWaha:
         }
         if sender:
             message["participant"] = sender
+        if chat_alt or sender_alt:
+            wire = {"remoteJid": chat, "fromMe": from_me, "id": key, "participant": sender or ""}
+            if chat_alt:
+                wire["remoteJidAlt"] = chat_alt.replace("@c.us", "@s.whatsapp.net")
+            if sender_alt:
+                wire["participantAlt"] = sender_alt.replace("@c.us", "@s.whatsapp.net")
+            message["_data"] = {"key": wire}
         self.messages[full_id] = message
         if hidden:
             self.hidden.add(full_id)
@@ -186,6 +200,9 @@ class FakeStaging:
     def chat_rows(self, chat: str) -> dict[str, str]:
         prefix = f"{chat}:day:"
         return {key: value for key, value in self.stored.items() if key.startswith(prefix)}
+
+    def lid_row_ids(self) -> set[str]:
+        return {key for key in self.stored if "@lid:day:" in key}
 
     def load(self, rows: list[dict[str, Any]]) -> None:
         ids = [row["id"] for row in rows]

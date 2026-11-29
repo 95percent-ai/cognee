@@ -38,6 +38,11 @@ Design
 * **Every run is a full pass**, newest first, over ``chats/all/messages``. It is the only
   read that finds history delivered late, and with the merge it is idempotent: an unchanged
   day is never emitted, so an idle run yields nothing.
+* **A chat is keyed by its phone number once it is known**, by its LID until then (see
+  :mod:`.whatsapp_ids`; WAHA learns the number behind a LID after the fact). A run that
+  knows the number of a LID it stored rows under moves those rows to the number: the LID's
+  row is deleted and its messages are merged into the number's row of the same day
+  (``moved`` in the stats).
 * **A run is bounded and resumable.** A spent wall-clock budget, or an outage or a lost
   session after rows were emitted, stops the run cleanly: what was read is stored,
   ``cognee_sync_stats`` reports ``failed_<reason>``, and the next run resumes at
@@ -55,13 +60,25 @@ and anyone with read access to the target dataset can see it.
 import json
 import re
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypedDict, cast
 from urllib.parse import quote, urlparse
 
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion import dlt_utils
+from cognee.tasks.ingestion.connectors.whatsapp_ids import (
+    NO_LIDS,
+    Jid,
+    LidDirectory,
+    chat_kind,
+    display_name,
+    is_lid,
+    mentions_lid,
+    message_key,
+    normalize_jid,
+    stated_pairs,
+)
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
     NODE_SET_COLUMN,
@@ -105,6 +122,23 @@ MESSAGES_ROUTE = "/api/{session}/chats/all/messages"
 CONTACTS_ROUTE = "/api/contacts/all"
 GROUPS_ROUTE = "/api/{session}/groups"
 LIDS_ROUTE = "/api/{session}/lids"
+_DAY_MARK = ":day:"
+
+# A chat and a UTC day (``YYYY-MM-DD``): what one row holds.
+ChatDay = tuple[Jid, str]
+# What a function that re-keys an id does (``LidDirectory.resolve``).
+Resolve = Callable[[Jid], Jid]
+
+
+# The facts of one message, as the ``messages`` column stores them. ``from`` is a keyword,
+# hence the functional form.
+ReplyRecord = TypedDict("ReplyRecord", {"id": str, "from": str, "text": str})
+_RecordBase = TypedDict("_RecordBase", {"id": str, "ts": int, "from": str, "me": bool, "text": str})
+
+
+class MessageRecord(_RecordBase, total=False):
+    files: list[str]
+    reply: ReplyRecord
 
 
 # ---------------------------------------------------------------------------
@@ -226,41 +260,8 @@ class WahaClient:
 
 
 # ---------------------------------------------------------------------------
-# Ids
+# Names (the ids and LIDs are in whatsapp_ids)
 # ---------------------------------------------------------------------------
-def normalize_jid(value: Any) -> str:
-    """A WhatsApp id as the source keys it: no device part, a phone-number id as ``@c.us``."""
-    if not isinstance(value, str) or "@" not in value:
-        return ""
-    user, _, server = value.strip().partition("@")
-    user = user.split(":", 1)[0]
-    if server == "s.whatsapp.net":
-        server = "c.us"
-    return f"{user}@{server}" if user and server else ""
-
-
-def message_key(message_id: Any) -> str:
-    """The id WhatsApp gave the message, out of WAHA's ``<fromMe>_<chat>_<id>[_<sender>]``.
-
-    Events name a message by this short id, and it is the same whichever side of an
-    LID / phone-number pair the chat is listed under.
-    """
-    if not isinstance(message_id, str) or not message_id:
-        return ""
-    parts = message_id.split("_")
-    return parts[2] if len(parts) >= 3 and parts[0] in ("true", "false") else message_id
-
-
-def chat_kind(chat: str) -> str | None:
-    """``group`` or ``direct``; ``None`` for what is never synced (status, broadcast lists,
-    channels, anything else)."""
-    if chat.endswith("@g.us"):
-        return "group"
-    if chat.endswith(("@c.us", "@lid")):
-        return "direct"
-    return None
-
-
 def contact_names(contacts: Iterable[Any]) -> dict[str, str]:
     """``id -> name`` out of WAHA's contact list. The saved name first: a push name is what
     the person calls themselves and changes more often."""
@@ -295,27 +296,6 @@ def group_names(groups: Any) -> dict[str, str] | None:
     return names
 
 
-def lid_numbers(entries: Iterable[Any]) -> dict[str, str]:
-    """``LID -> phone-number id`` for the LIDs WAHA knows the number of."""
-    pairs = (
-        (normalize_jid(entry.get("lid")), normalize_jid(entry.get("pn")))
-        for entry in entries
-        if isinstance(entry, dict)
-    )
-    return {lid: number for lid, number in pairs if lid and number}
-
-
-def display_name(jid: str, *, account_id: str, own_name: str, contacts: Mapping[str, str]) -> str:
-    """The name a reader sees for ``jid``: the account's own name, the contact's, else the
-    phone number, else the id as it is."""
-    if jid == account_id and own_name:
-        return own_name
-    if contacts.get(jid):
-        return contacts[jid]
-    user, _, server = jid.partition("@")
-    return f"+{user}" if server == "c.us" and user.isdigit() else jid or "unknown"
-
-
 def _day(ts: int) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
 
@@ -330,7 +310,12 @@ def _when(ts: int) -> str:
 
 
 def row_id(chat: str, day: str) -> str:
-    return f"{chat}:day:{day}"
+    return f"{chat}{_DAY_MARK}{day}"
+
+
+def split_row_id(key: str) -> ChatDay:
+    chat, _, day = key.rpartition(_DAY_MARK)
+    return Jid(chat), day
 
 
 def _snippet(text: str, words: int) -> str:
@@ -344,7 +329,7 @@ def _title(text: str, author: str, ts: int) -> str:
     return f"{_snippet(text, _TITLE_WORDS)} — {author}, {_day(ts)}"
 
 
-def _dumps(records: list[dict[str, Any]]) -> str:
+def _dumps(records: Sequence[MessageRecord]) -> str:
     return json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -369,10 +354,10 @@ def to_record(
     ts: int,
     key: str,
     *,
-    chat: str,
+    chat: Jid,
     account_id: str,
-    canonical: Callable[[str], str],
-) -> dict[str, Any] | None:
+    canonical: Resolve,
+) -> MessageRecord | None:
     """The facts of one message of ``chat``, with ids and no names; ``None`` when nothing
     of it is content. ``canonical`` maps a WhatsApp id to the one the source keys by."""
     from_me = bool(message.get("fromMe"))
@@ -390,7 +375,7 @@ def to_record(
         sender = canonical(normalize_jid(message.get("participant")))
     else:
         sender = chat
-    record: dict[str, Any] = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
+    record: MessageRecord = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
     if files:
         record["files"] = files
     reply = message.get("replyTo")
@@ -403,31 +388,59 @@ def to_record(
     return record
 
 
-def merge_day(
-    stored: str | None, read: Mapping[str, dict[str, Any]], excluded: Collection[str]
-) -> tuple[list[dict[str, Any]], bool]:
-    """A day's messages after a run, and whether they differ from what is stored.
-
-    ``stored`` is the row's ``messages`` column, ``read`` the messages read now by id. A
-    message read again replaces its stored record (an edit); one that is only stored stays
-    (WAHA not showing it means nothing); one in ``excluded`` goes.
-    """
+def parse_messages(stored: str | None) -> list[MessageRecord]:
+    """A row's ``messages`` column; ``[]`` for a row that is not stored."""
     try:
-        before = json.loads(stored) if stored else []
+        return cast(list[MessageRecord], json.loads(stored)) if stored else []
     except ValueError:
         raise WhatsAppSourceError("WhatsApp: a stored row's messages are not JSON") from None
-    merged = {record["id"]: record for record in before} | dict(read)
+
+
+def canonical_record(record: MessageRecord, resolve: Resolve) -> MessageRecord:
+    """``record`` with its sender ids as they are keyed now: a LID stored before its number
+    was known becomes the number."""
+    out = cast(MessageRecord, {**record, "from": resolve(Jid(record["from"]))})
+    reply = record.get("reply")
+    if reply and reply.get("from"):
+        out["reply"] = {**reply, "from": resolve(Jid(reply["from"]))}
+    return out
+
+
+def _same(jid: Jid) -> Jid:
+    return jid
+
+
+def merge_day(
+    stored: Sequence[MessageRecord],
+    read: Mapping[str, MessageRecord],
+    excluded: Collection[str],
+    *,
+    adopted: Sequence[MessageRecord] = (),
+    resolve: Resolve = _same,
+) -> tuple[list[MessageRecord], bool]:
+    """A day's messages after a run, and whether they differ from the row's stored ones.
+
+    ``stored`` is the row's own ``messages``, ``read`` the messages read now by id, and
+    ``adopted`` what was stored for the same day under a LID now known to be this chat's.
+    A message read again replaces its stored record (an edit); one that is only stored
+    stays (WAHA not showing it means nothing); one in ``excluded`` goes. Every sender id is
+    re-keyed with ``resolve``, so a number learned since the row was stored lands in it.
+    """
+    merged = {
+        record["id"]: canonical_record(record, resolve)
+        for record in [*adopted, *stored, *read.values()]
+    }
     after = sorted(
         (record for key, record in merged.items() if key not in excluded),
         key=lambda record: (record["ts"], record["id"]),
     )
-    return after, after != before
+    return after, after != list(stored)
 
 
 def render_row(
-    chat: str,
+    chat: Jid,
     day: str,
-    records: list[dict[str, Any]],
+    records: Sequence[MessageRecord],
     *,
     name_of: Callable[[str], str],
     chat_name: str,
@@ -435,7 +448,7 @@ def render_row(
     """The document of one chat-day from its messages, oldest first. ``name_of`` turns a
     sender id into the name a reader sees; ``records`` is not empty."""
 
-    def block(record: dict[str, Any]) -> str:
+    def block(record: MessageRecord) -> str:
         lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {record['text']}".rstrip()]
         reply = record.get("reply")
         if reply:
@@ -493,9 +506,16 @@ class _Staging:
     def chat_rows(self, chat: str) -> dict[str, str]:
         """``id -> messages`` of every stored day of ``chat``."""
         escaped = "".join(f"!{char}" if char in "!%_" else char for char in chat)
-        return self._select("id LIKE :prefix ESCAPE '!'", {"prefix": f"{escaped}:day:%"})
+        return self._select("id LIKE :prefix ESCAPE '!'", {"prefix": f"{escaped}{_DAY_MARK}%"})
 
-    def _select(self, where: str, params: dict[str, str]) -> dict[str, str]:
+    def lid_row_ids(self) -> set[str]:
+        """The ids of the rows stored under a LID: the ones a known number moves."""
+        pattern = {"pattern": f"%@lid{_DAY_MARK}%"}
+        return set(self._select("id LIKE :pattern", pattern, columns="id, NULL"))
+
+    def _select(
+        self, where: str, params: dict[str, str], *, columns: str = "id, messages"
+    ) -> dict[str, str]:
         import dlt
         from dlt.common.configuration.container import Container
         from dlt.common.exceptions import DltException
@@ -513,7 +533,7 @@ class _Staging:
             # checker rejects every ``with`` over it; this is dlt's documented use.
             with dlt.current.pipeline().sql_client() as client:  # ty: ignore[invalid-context-manager]
                 table = client.make_qualified_table_name(self._table)
-                query = f"SELECT id, messages FROM {table} WHERE {where}"
+                query = f"SELECT {columns} FROM {table} WHERE {where}"
                 with client.execute_query(query, **params) as cursor:
                     return {row[0]: row[1] for row in cursor.fetchall()}
         except DatabaseUndefinedRelation:
@@ -573,18 +593,22 @@ class _Walker:
         # what is left for the next run.
         self.changed = changed_chats if changed_chats is not None else set()
         self.own_name = ""
-        # Names and LID mappings, read in bulk the first time a run needs them.
+        # Names, read in bulk the first time a run renders a row.
         self.contacts: dict[str, str] | None = None
         self.groups: dict[str, str] = {}
-        self.lids: dict[str, str] | None = None
+        # What is known about LIDs: read from WAHA the first time the run meets a LID, and
+        # added to by every message that states its own pair.
+        self.lids: LidDirectory | None = None
+        # Rows stored under a LID and not yet moved to its number.
+        self.lid_rows: set[str] = set()
         # The days read and not yet merged: (chat, day) -> message key -> record.
-        self.buffer: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+        self.buffer: dict[ChatDay, dict[str, MessageRecord]] = {}
         # Row ids this run already yielded: one row per id and load.
         self.emitted: set[str] = set()
 
     # -- requests ----------------------------------------------------------
     def _progressed(self) -> bool:
-        return bool(self.stats["emitted"] or self.stats["deleted"])
+        return bool(self.stats["emitted"] or self.stats["deleted"] or self.stats["moved"])
 
     def _call(self, route: str, *, params: Mapping[str, Any] | None = None, **path: str) -> Any:
         """One request within the run's budget."""
@@ -670,31 +694,52 @@ class _Walker:
         if groups is None:
             self._malformed(GROUPS_ROUTE, "invalid_response")
         self.groups, self.contacts = groups, contacts
+        # WAHA lists a contact it knows only by LID under the LID: naming its number needs
+        # the directory.
+        if any(is_lid(jid) for jid in contacts):
+            self._directory()
 
-    def _canonical(self, jid: str) -> str:
-        """``jid`` as a phone-number id when WAHA knows the number behind an LID."""
-        if not jid.endswith("@lid"):
-            return jid
+    # -- ids -----------------------------------------------------------------
+    def _directory(self) -> LidDirectory:
+        """What is known about LIDs, read from WAHA the first time it is needed."""
         if self.lids is None:
-            self.lids = lid_numbers(self._paged(LIDS_ROUTE, {}, session=self.session))
-        return self.lids.get(jid, jid)
+            self.lids = LidDirectory.from_entries(self._paged(LIDS_ROUTE, {}, session=self.session))
+        return self.lids
+
+    def _known(self) -> LidDirectory:
+        """What is known so far, without asking WAHA."""
+        return self.lids or NO_LIDS
+
+    def _canonical(self, jid: Jid) -> Jid:
+        """``jid`` as the source keys it: the number of a LID when it is known."""
+        return self._directory().resolve(jid) if is_lid(jid) else jid
+
+    def _is_excluded(self, chat: Jid) -> bool:
+        return not self.excluded_chats.isdisjoint(self._known().aliases(chat))
+
+    def _excluded_in(self, chat: Jid) -> frozenset[str]:
+        """The messages taken out of ``chat``, under any of its ids."""
+        return frozenset().union(*(self.excluded.get(a, ()) for a in self._known().aliases(chat)))
 
     def _name(self, jid: str) -> str:
         return display_name(
-            jid,
+            Jid(jid),
             account_id=self.account_id,
             own_name=self.own_name,
             contacts=self.contacts or {},
+            lids=self._known(),
         )
 
-    def _chat_name(self, chat: str) -> str:
-        return self.groups.get(chat, "") if chat.endswith("@g.us") else self._name(chat)
+    def _chat_name(self, chat: Jid) -> str:
+        return self.groups.get(chat, "") if chat_kind(chat) == "group" else self._name(chat)
 
     # -- reading -------------------------------------------------------------
     def _take(self, message: dict[str, Any], ts: int, key: str) -> None:
         """Put one message into its chat's day, unless nothing of it is content."""
+        if mentions_lid(message):
+            self.lids = self._directory().learn(stated_pairs(message))
         chat = self._canonical(normalize_jid(message.get("from")))
-        if chat_kind(chat) is None or chat in self.excluded_chats:
+        if chat_kind(chat) is None or self._is_excluded(chat):
             return
         record = to_record(
             message, ts, key, chat=chat, account_id=self.account_id, canonical=self._canonical
@@ -703,15 +748,45 @@ class _Walker:
             self.buffer.setdefault((chat, _day(ts)), {})[key] = record
 
     # -- merging and rendering ------------------------------------------------
+    def _rekey_buffer(self) -> None:
+        """Move the days buffered under a LID whose number the run learned since."""
+        known = self._known()
+        for chat, day in list(self.buffer):
+            number = known.resolve(chat)
+            if number != chat:
+                read = self.buffer.pop((chat, day))
+                self.buffer.setdefault((number, day), {}).update(read)
+
+    def _moved_here(self, chat: Jid, day: str) -> list[str]:
+        """The rows stored for ``day`` under a LID now known to be ``chat``'s."""
+        return sorted(
+            key
+            for alias in self._known().aliases(chat)
+            if alias != chat and (key := row_id(alias, day)) in self.lid_rows
+        )
+
     def _row(
-        self, chat: str, day: str, stored: str | None, read: dict[str, dict[str, Any]]
+        self, chat: Jid, day: str, stored: str | None, read: Mapping[str, MessageRecord]
     ) -> Iterator[dict[str, Any]]:
         """The row of one chat-day, if this run changed it; a tombstone when it is left
-        with no message."""
+        with no message. Rows of the day stored under the chat's LID are moved into it."""
         key = row_id(chat, day)
         if key in self.emitted:
             return  # yielded by this run already; the next pass merges what is newer
-        records, changed = merge_day(stored, read, self.excluded.get(chat, frozenset()))
+        moved = self._moved_here(chat, day)
+        adopted = self.staging.rows(moved) if moved else {}
+        records, changed = merge_day(
+            parse_messages(stored),
+            read,
+            self._excluded_in(chat),
+            adopted=[record for old in moved for record in parse_messages(adopted.get(old))],
+            resolve=self._known().resolve,
+        )
+        for old in moved:
+            self.lid_rows.discard(old)
+            self.emitted.add(old)
+            self.stats["moved"] += 1
+            yield {"id": old, "_deleted": True}
         if not changed:
             self.stats["skipped"] += 1
             return
@@ -729,30 +804,62 @@ class _Walker:
 
     def _flush(self, done: Callable[[str], bool]) -> Iterator[dict[str, Any]]:
         """Merge and yield every buffered day ``done`` says the walk has left."""
+        self._rekey_buffer()
         keys = sorted(
             (key for key in self.buffer if done(key[1])),
             key=lambda key: (key[1], key[0]),
             reverse=True,
         )
+        yield from self._rows_of(keys, self.buffer)
+        for key in keys:
+            del self.buffer[key]
+
+    def _rows_of(
+        self, keys: Sequence[ChatDay], read: Mapping[ChatDay, Mapping[str, MessageRecord]]
+    ) -> Iterator[dict[str, Any]]:
+        """The rows of ``keys``, each merged with its stored row and ``read``."""
         stored = self.staging.rows([row_id(chat, day) for chat, day in keys]) if keys else {}
         for chat, day in keys:
-            yield from self._row(chat, day, stored.get(row_id(chat, day)), self.buffer[chat, day])
-            del self.buffer[chat, day]
+            yield from self._row(
+                chat, day, stored.get(row_id(chat, day)), read.get((chat, day), {})
+            )
 
     # -- the run -------------------------------------------------------------
     def _sweep(self) -> Iterator[dict[str, Any]]:
-        """Forget first: the stored days of excluded chats, and in the marked chats every
-        stored day that holds an excluded message, whether or not WAHA still shows it."""
+        """Forget first: the stored days of excluded chats under any of their ids, and in
+        the marked chats every stored day that holds an excluded message, whether or not
+        WAHA still shows it."""
+        known = self._known()
         for chat in sorted(self.excluded_chats):
-            for key in sorted(self.staging.chat_rows(chat)):
-                self.emitted.add(key)
-                self.stats["deleted"] += 1
-                yield {"id": key, "_deleted": True}
+            for alias in sorted(known.aliases(Jid(chat))):
+                for key in sorted(self.staging.chat_rows(alias)):
+                    if key in self.emitted:
+                        continue
+                    self.lid_rows.discard(key)
+                    self.emitted.add(key)
+                    self.stats["deleted"] += 1
+                    yield {"id": key, "_deleted": True}
         for chat in sorted(self.changed):
-            if chat not in self.excluded_chats:
-                for key, stored in sorted(self.staging.chat_rows(chat).items()):
-                    yield from self._row(chat, key.rsplit(":day:", 1)[1], stored, {})
+            target = known.resolve(Jid(chat))
+            if not self._is_excluded(target):
+                days = {
+                    split_row_id(key)[1]
+                    for alias in known.aliases(target)
+                    for key in self.staging.chat_rows(alias)
+                }
+                yield from self._rows_of([(target, day) for day in sorted(days)], {})
             self.changed.discard(chat)
+
+    def _move_rest(self) -> Iterator[dict[str, Any]]:
+        """Move the rows stored under a LID whose number is known now, on the days the walk
+        did not read (a day it read was moved when it was merged)."""
+        known = self._known()
+        keys = sorted(
+            {(known.resolve(lid), day) for lid, day in map(split_row_id, self.lid_rows)}
+            - {split_row_id(key) for key in self.lid_rows},
+            reverse=True,
+        )
+        yield from self._rows_of([key for key in keys if not self._is_excluded(key[0])], {})
 
     def _walk(self) -> Iterator[dict[str, Any]]:
         """Read every stored message, newest first, and merge each day the walk leaves."""
@@ -826,8 +933,13 @@ class _Walker:
             # Another session of the account has another store: its pass starts at the top.
             state.pop("position", None)
             state["session"] = self.session
+        self.lid_rows = self.staging.lid_row_ids()
+        named = [*self.excluded_chats, *self.excluded, *self.changed]
+        if self.lid_rows or any(is_lid(jid) for jid in named):
+            self._directory()
         yield from self._sweep()
         yield from self._walk()
+        yield from self._move_rest()
 
 
 def _iter_rows(
@@ -965,7 +1077,7 @@ def whatsapp_source(
     )
     def whatsapp_chats():
         stats.clear()
-        stats.update(scanned=0, emitted=0, skipped=0, deleted=0, failed=0, requests=0)
+        stats.update(scanned=0, emitted=0, skipped=0, deleted=0, moved=0, failed=0, requests=0)
         rows = _iter_rows(
             client,
             session,
