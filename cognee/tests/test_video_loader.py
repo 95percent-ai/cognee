@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -359,3 +360,235 @@ async def test_extract_audio_invocation_error_cleans_up(mock_run, loader):
         await loader._extract_audio("/usr/bin/ffmpeg", "/videos/clip.mkv")
 
     assert removed.paths and not os.path.exists(removed.paths[0])
+
+
+# ---------------------------------------------------------------------------
+# describe_frame: the middle frame described and the audio track transcribed
+# ---------------------------------------------------------------------------
+
+from cognee.infrastructure.loaders.core import video_loader as video_module  # noqa: E402
+from cognee.infrastructure.loaders.core.video_loader import (  # noqa: E402
+    VideoProbe,
+    parse_probe,
+)
+from cognee.infrastructure.loaders.exceptions import UnreadableFileContentError  # noqa: E402
+
+_METADATA = {"content_hash": "hash123", "extension": "mp4"}
+
+
+def _probe_json(duration="15.0", kinds=("video", "audio")):
+    streams = [{"codec_type": kind} for kind in kinds]
+    return json.dumps({"streams": streams, "format": {"duration": duration}})
+
+
+def test_parse_probe_reads_the_length_and_the_streams():
+    assert parse_probe(_probe_json(), "v.mp4") == VideoProbe(15.0, True, True)
+    assert parse_probe(_probe_json(kinds=("video",)), "v.mp4") == VideoProbe(15.0, True, False)
+    assert parse_probe(_probe_json(kinds=("audio",)), "v.mp4") == VideoProbe(15.0, False, True)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "not json",
+        _probe_json(kinds=()),
+        '{"streams": [{"codec_type": "video"}], "format": {}}',
+        _probe_json(duration="0"),
+        _probe_json(duration="N/A"),
+    ],
+)
+def test_parse_probe_refuses_what_is_not_a_readable_video(output):
+    with pytest.raises(UnreadableFileContentError):
+        parse_probe(output, "v.mp4")
+
+
+class _Tools:
+    """Patches for one describe_frame load: the two programs, the probe, the frame, the
+    image description and the transcript."""
+
+    def __init__(self, probe, *, description="A dog runs on a beach.", transcript=None):
+        self.probe = probe
+        self.description = description
+        self.transcript = transcript or _FakeTranscript("Hello there.", segments=None)
+        self.frames = []
+
+    def __enter__(self):
+        frames = self.frames
+
+        async def extract_frame(_self, ffmpeg, path, seconds):
+            frames.append(seconds)
+            fd, frame = video_module.tempfile.mkstemp(suffix=".jpg")
+            os.write(fd, b"jpeg")
+            os.close(fd)
+            self.frame_path = frame
+            return frame
+
+        self._patches = [
+            patch.object(video_module, "_resolve_ffmpeg", return_value="/usr/bin/ffmpeg"),
+            patch.object(video_module, "_resolve_ffprobe", return_value="/usr/bin/ffprobe"),
+            patch.object(VideoLoader, "_probe", new=AsyncMock(return_value=self.probe)),
+            patch.object(VideoLoader, "_extract_frame", new=extract_frame),
+            patch.object(VideoLoader, "_extract_audio", new=AsyncMock(return_value="/tmp/x.wav")),
+            patch.object(video_module, "get_file_metadata", new=AsyncMock(return_value=_METADATA)),
+            patch(
+                "cognee.infrastructure.loaders.core.image_loader.ImageLoader.load",
+                new=AsyncMock(return_value=self.description),
+            ),
+            patch.object(
+                video_module.LLMGateway,
+                "create_transcript",
+                new=AsyncMock(return_value=self.transcript),
+            ),
+        ]
+        self.mocks = [p.start() for p in self._patches]
+        return self
+
+    def __exit__(self, *exc):
+        for p in self._patches:
+            p.stop()
+        return False
+
+    @property
+    def image_load(self):
+        return self.mocks[6]
+
+    @property
+    def transcribe(self):
+        return self.mocks[7]
+
+
+@pytest.mark.asyncio
+async def test_describe_frame_gives_the_middle_frame_then_the_transcript(loader):
+    with _Tools(VideoProbe(15.0, True, True)) as tools:
+        text = await loader.load(FIXTURE_PATH, persist=False, describe_frame=True)
+    assert text == (
+        "Middle frame (00:00:07): A dog runs on a beach.\n\nAudio transcript:\nHello there."
+    )
+    assert tools.frames == [7.5]
+    tools.image_load.assert_awaited_once()
+    assert tools.image_load.await_args.kwargs == {"persist": False}
+    assert not os.path.exists(tools.frame_path)  # the temporary frame is removed
+
+
+@pytest.mark.asyncio
+async def test_a_clip_without_sound_gives_its_frame_alone(loader):
+    """A WhatsApp GIF is an mp4 with no audio stream: the plain loader raises on it."""
+    with _Tools(VideoProbe(8.5, True, False)) as tools:
+        text = await loader.load(FIXTURE_PATH, persist=False, describe_frame=True)
+    assert text == "Middle frame (00:00:04): A dog runs on a beach."
+    tools.transcribe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_file_with_only_sound_gives_its_transcript_alone(loader):
+    with _Tools(VideoProbe(30.0, False, True)) as tools:
+        text = await loader.load(FIXTURE_PATH, persist=False, describe_frame=True)
+    assert text == "Audio transcript:\nHello there."
+    tools.image_load.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_part_with_no_text_is_left_out(loader):
+    silent = _FakeTranscript("", segments=None)
+    with _Tools(VideoProbe(4.0, True, True), transcript=silent):
+        text = await loader.load(FIXTURE_PATH, persist=False, describe_frame=True)
+    assert text == "Middle frame (00:00:02): A dog runs on a beach."
+
+
+@pytest.mark.asyncio
+async def test_the_frame_is_removed_when_describing_it_fails(loader):
+    with _Tools(VideoProbe(15.0, True, True)) as tools:
+        tools.image_load.side_effect = RuntimeError("vision model failed")
+        with pytest.raises(RuntimeError, match="vision model failed"):
+            await loader.load(FIXTURE_PATH, persist=False, describe_frame=True)
+        assert not os.path.exists(tools.frame_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["_resolve_ffmpeg", "_resolve_ffprobe"])
+async def test_describe_frame_needs_ffmpeg_and_ffprobe(loader, missing):
+    with (
+        _Tools(VideoProbe(15.0, True, True)),
+        patch.object(video_module, missing, return_value=None),
+        pytest.raises(RuntimeError, match="needs ffmpeg and ffprobe"),
+    ):
+        await loader.load(FIXTURE_PATH, persist=False, describe_frame=True)
+
+
+@pytest.mark.asyncio
+async def test_without_the_option_nothing_is_probed_or_described(loader):
+    """Off by default: the plain transcript, as before."""
+    with _Tools(VideoProbe(15.0, True, True)) as tools:
+        tools.transcribe.return_value = _FakeTranscript("plain", segments=SEGMENTS)
+        with patch("cognee.infrastructure.loaders.core.video_loader.os.remove"):
+            text = await loader.load(FIXTURE_PATH, persist=False)
+    assert text == EXPECTED_TRANSCRIPT
+    tools.mocks[2].assert_not_awaited()  # _probe
+    tools.image_load.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@patch("cognee.infrastructure.loaders.core.video_loader.subprocess.run")
+async def test_a_probe_that_fails_is_an_unreadable_file(mock_run, loader):
+    mock_run.return_value = MagicMock(returncode=1, stdout=b"", stderr=b"moov atom not found")
+    with pytest.raises(UnreadableFileContentError):
+        await loader._probe("/usr/bin/ffprobe", "/videos/broken.mp4")
+
+
+@pytest.mark.asyncio
+@patch("cognee.infrastructure.loaders.core.video_loader.subprocess.run")
+async def test_a_frame_ffmpeg_cannot_write_raises_and_cleans_up(mock_run, loader):
+    mock_run.return_value = MagicMock(returncode=1, stderr=b"Invalid data found")
+    with (
+        _RemoveSpy() as removed,
+        pytest.raises(RuntimeError, match="failed to extract a frame"),
+    ):
+        await loader._extract_frame("/usr/bin/ffmpeg", "/videos/clip.mp4", 2.0)
+    assert removed.paths and removed.paths[0].endswith(".jpg")
+    assert not os.path.exists(removed.paths[0])
+
+
+_NEEDS_TOOLS = pytest.mark.skipif(
+    not (video_module._resolve_ffmpeg() and video_module._resolve_ffprobe()),
+    reason="needs ffmpeg and ffprobe",
+)
+
+
+def _make_clip(path, *, with_audio):
+    """A one-second test clip made by ffmpeg itself, with or without a sound track."""
+    import subprocess
+
+    command = [video_module._resolve_ffmpeg(), "-v", "error", "-y", "-f", "lavfi"]
+    command += ["-i", "testsrc=size=64x64:rate=10:duration=1"]
+    if with_audio:
+        command += ["-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-shortest"]
+    command += ["-pix_fmt", "yuv420p", str(path)]
+    subprocess.run(command, check=True, capture_output=True)
+    return str(path)
+
+
+@pytest.mark.asyncio
+@_NEEDS_TOOLS
+@pytest.mark.parametrize("with_audio", [True, False])
+async def test_real_ffprobe_sees_the_streams_and_ffmpeg_writes_the_frame(
+    loader, tmp_path, with_audio
+):
+    clip = _make_clip(tmp_path / "clip.mp4", with_audio=with_audio)
+    probe = await loader._probe(video_module._resolve_ffprobe(), clip)
+    assert probe.has_video and probe.has_audio is with_audio
+    assert 0.5 < probe.duration < 1.5
+    frame = await loader._extract_frame(video_module._resolve_ffmpeg(), clip, probe.duration / 2)
+    try:
+        with open(frame, "rb") as handle:
+            assert handle.read(2) == b"\xff\xd8"  # a JPEG
+    finally:
+        os.remove(frame)
+
+
+@pytest.mark.asyncio
+@_NEEDS_TOOLS
+async def test_real_ffprobe_finds_the_stub_sample_unreadable(loader):
+    """The repo's sample_video.mp4 is a 24-byte header with no streams."""
+    with pytest.raises(UnreadableFileContentError):
+        await loader._probe(video_module._resolve_ffprobe(), FIXTURE_PATH)
