@@ -194,6 +194,7 @@ async def test_an_account_is_one_source_in_its_own_dataset(sync_mocks):
             "excluded_chats": [TEAM],
             "excluded_messages": {ANA: ["A1"]},
             "changed_chats": ANY,
+            "media_max_age_hours": 48,
         }
     ]
     dataset = ingestion.dataset_name_for_account("whatsapp", "", ACCOUNT)
@@ -326,3 +327,49 @@ def test_the_client_is_built_from_the_operators_settings(monkeypatch):
     monkeypatch.setattr(settings_module.whatsapp_settings, "waha_api_key", "")
     with pytest.raises(RuntimeError, match="WHATSAPP_WAHA_API_KEY is not configured"):
         sync_module.build_client()
+
+
+# --- attachments ---
+
+
+@pytest.mark.asyncio
+async def test_the_media_window_setting_is_handed_to_the_source(sync_mocks, monkeypatch):
+    monkeypatch.setattr(sync_module.whatsapp_settings, "media_max_age_hours", 72)
+    await sync_whatsapp(make_credential())
+    assert sync_mocks.source.call_args.kwargs["media_max_age_hours"] == 72
+
+
+@pytest.mark.asyncio
+async def test_attachments_a_budget_left_unread_are_read_by_another_run_at_once(sync_mocks):
+    left = {"scanned": 9, "media_done": 1, "media_pending": 2}
+    sync_mocks.runs.extend([{"stats": left}, {"stats": {"scanned": 9, "media_done": 2}}])
+    await sync_whatsapp(make_credential())
+    assert sync_mocks.source.call_count == 2
+    assert recorded(sync_mocks)[0] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_attachments_that_could_not_be_read_at_all_wait_for_the_next_sync(sync_mocks):
+    stuck = {"scanned": 9, "media_pending": 2, "skipped_media_needs_llm": 2}
+    sync_mocks.runs.append({"stats": stuck})
+    await sync_whatsapp(make_credential())
+    assert sync_mocks.source.call_count == 1
+    status, counts = recorded(sync_mocks)
+    assert status == "degraded" and counts["failed"] == 0
+    assert degraded_reasons(counts) == [
+        "Attachments are not read: images, audio and video need a configured LLM."
+    ]
+
+
+def test_the_media_window_setting_is_a_whole_number_of_hours(monkeypatch):
+    from pydantic import ValidationError
+
+    from cognee.modules.integrations.whatsapp.whatsapp_settings import WhatsAppSettings
+
+    monkeypatch.setenv("WHATSAPP_MEDIA_MAX_AGE_HOURS", "24")
+    assert WhatsAppSettings().media_max_age_hours == 24
+    monkeypatch.delenv("WHATSAPP_MEDIA_MAX_AGE_HOURS")
+    assert WhatsAppSettings().media_max_age_hours == 48
+    monkeypatch.setenv("WHATSAPP_MEDIA_MAX_AGE_HOURS", "-1")
+    with pytest.raises(ValidationError):
+        WhatsAppSettings()

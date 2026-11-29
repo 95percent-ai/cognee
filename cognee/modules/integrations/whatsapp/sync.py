@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from cognee.modules.integrations import ingestion
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
-from cognee.modules.integrations.whatsapp.whatsapp_settings import require
+from cognee.modules.integrations.whatsapp.whatsapp_settings import require, whatsapp_settings
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("whatsapp_integration")
@@ -57,6 +57,27 @@ DEGRADED_REASONS = {
     "failed_budget": "Large history: the sync continues where it stopped.",
     "failed_stalled": "The WAHA server answered too slowly for a sync to make progress.",
 }
+# Attachments a sync could not read. They are tried again while they are in the window
+# (WHATSAPP_MEDIA_MAX_AGE_HOURS) and make the sync degraded, not failed: the messages
+# themselves are in memory.
+MEDIA_PROBLEMS = {
+    "skipped_media_needs_llm": (
+        "Attachments are not read: images, audio and video need a configured LLM."
+    ),
+    "skipped_media_no_loader": (
+        "Some attachments cannot be read on this server: a loader extra, or ffmpeg for "
+        "video, is missing."
+    ),
+    "failed_media_unavailable": "Some attachments could not be fetched from WAHA.",
+    "failed_media_conversion": "Some attachments could not be converted to text.",
+    "failed_media_location": (
+        "WAHA serves some attachments from storage cognee does not read from (S3)."
+    ),
+}
+DEGRADED_REASONS = {**DEGRADED_REASONS, **MEDIA_PROBLEMS}
+# The source's counters of attachments read in a run and of those left for the next one.
+MEDIA_DONE_KEY = "media_done"
+MEDIA_PENDING_KEY = "media_pending"
 DEGRADED_FALLBACK = "Some content could not be processed. Sync again to retry."
 
 
@@ -194,6 +215,7 @@ async def _sync_source(
             excluded_chats=excluded_chats(metadata),
             excluded_messages=excluded_messages(metadata),
             changed_chats=unread,
+            media_max_age_hours=whatsapp_settings.media_max_age_hours,
         )
         sources.append(source)
         return source
@@ -215,8 +237,11 @@ async def _sync_source(
         await _clear_read_marks(
             credential, {chat: stamp for chat, stamp in marks.items() if chat not in unread}
         )
-        _continue_a_cut_pass(credential, counts, ingestion.source_counts(sources[0]))
-    return (SYNC_STATUS_DEGRADED if counts["failed"] else SYNC_STATUS_OK), counts
+        source_counts = ingestion.source_counts(sources[0])
+        _continue_a_cut_pass(credential, counts, source_counts)
+        _continue_reading_media(credential, source_counts)
+    degraded = counts["failed"] or any(counts.get(key) for key in MEDIA_PROBLEMS)
+    return (SYNC_STATUS_DEGRADED if degraded else SYNC_STATUS_OK), counts
 
 
 def _continue_a_cut_pass(
@@ -230,6 +255,15 @@ def _continue_a_cut_pass(
         ingestion.request_rerun_if_running(PROVIDER, str(credential.provider_account_id))
     else:
         counts[STALLED_KEY] = counts.get(STALLED_KEY, 0) + 1
+
+
+def _continue_reading_media(
+    credential: IntegrationCredential, source_counts: dict[str, int]
+) -> None:
+    """Attachments the run's budget left unread are read by another run at once, as long as
+    this one read any; one that read none is waiting on something a rerun cannot change."""
+    if source_counts.get(MEDIA_PENDING_KEY) and source_counts.get(MEDIA_DONE_KEY):
+        ingestion.request_rerun_if_running(PROVIDER, str(credential.provider_account_id))
 
 
 async def _clear_read_marks(credential: IntegrationCredential, read: dict[str, str]) -> None:

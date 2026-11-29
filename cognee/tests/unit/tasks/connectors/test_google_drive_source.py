@@ -1368,7 +1368,7 @@ def test_a_loader_failure_on_an_ingested_file_keeps_its_memory_and_the_cursor(mo
         lambda: _Engine(),
     )
     monkeypatch.setattr(gd_source, "extract_file_content", _REAL_EXTRACT)
-    monkeypatch.setattr(gd_source, "_loader_registered", lambda _extension: True)
+    monkeypatch.setattr(gd_source, "loader_registered", lambda _extension: True)
     monkeypatch.setattr(gd_source, "_download_file", fake_download)
     state = _delta_for(service, "doc")
     stats = {}
@@ -1619,9 +1619,9 @@ def test_loader_registered_matches_the_extensions_the_loaders_list(monkeypatch):
         "get_loader_engine",
         lambda: _Engine(),
     )
-    assert gd_source._loader_registered(".docx")
-    assert gd_source._loader_registered(".pptx")
-    assert not gd_source._loader_registered(".xlsx")
+    assert gd_source.loader_registered(".docx")
+    assert gd_source.loader_registered(".pptx")
+    assert not gd_source.loader_registered(".xlsx")
 
 
 @pytest.mark.parametrize("install_fixes_it", [True, False])

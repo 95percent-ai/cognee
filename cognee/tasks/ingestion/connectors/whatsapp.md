@@ -32,6 +32,11 @@ The WAHA server must:
 
 A WAHA API key that may read the session is enough for the source.
 
+To read attachments (see "Attachments"): a configured LLM for images, audio and video
+(`LLM_API_KEY`; with xAI, `LLM_PROVIDER=xai` also transcribes speech), `ffmpeg` and `ffprobe`
+on PATH for video, and on the WAHA server `WHATSAPP_FILES_LIFETIME` (seconds; `0` keeps files)
+at least as long as the attachment window, so a retry reads WAHA's stored copy.
+
 ## Usage
 
 ```python
@@ -72,6 +77,7 @@ Arguments beyond the ones above:
 | `excluded_messages` | `{chat id: [message ids]}` left out of every document for good |
 | `changed_chats` | A set of chat ids whose stored days are checked against `excluded_messages` in this run; the run removes each chat from the set when it is done |
 | `check_active` | A host's authorization checkpoint, called before every request |
+| `media_max_age_hours` | Attachments of messages at most this many hours old are read (default 48); `0` reads none |
 
 ## What is ingested
 
@@ -81,9 +87,9 @@ Every chat with a person and every group. One row per chat and UTC day:
 |---|---|
 | `id` | `<chat id>:day:<YYYY-MM-DD>` (permanent: the dlt primary key) |
 | `title` | `<the first ten words of the day's first message> — <author>, <YYYY-MM-DD>` |
-| `content` | one block per message, oldest first: `[<time> UTC] <author>: <text>`, then `In reply to <author>: "<first ten words>"` for a reply and `Attached: <file name or kind>` |
+| `content` | one block per message, oldest first: `[<time> UTC] <author>: <text>`, then `In reply to <author>: "<first ten words>"` for a reply, then the attachment: `Attached image, described: <text>`, `Attached audio, transcribed: <text>` or `Attached video: <text>` when it was read, else `Attached: <file name or kind>` |
 | `url` | always empty: WhatsApp has no link to a message |
-| `messages` | JSON text, the day's messages as facts: message id, time, sender id, text, attachment names, the reply it answers. No names. It is what the next run merges into |
+| `messages` | JSON text, the day's messages as facts: message id, time, sender id, text, attachment names, the attachment (`media`: kind, mimetype, file name, and once read its `state` and, for an image, audio or video, its `text`), the reply it answers. No names. It is what the next run merges into |
 | `cognee_node_set` | `["whatsapp:chat:<chat id>", "whatsapp:group"]` or `[…, "whatsapp:direct"]` |
 | `cognee_structure` | `{"ancestors": [{"kind": "whatsapp_chat", "id": <chat id>, "name": <chat name>}]}` |
 
@@ -102,18 +108,57 @@ Every chat with a person and every group. One row per chat and UTC day:
   named by its subject. Names are read in bulk (one contact list, one group list) by a run that
   renders at least one row.
 - The chat name is only in the structure, so renaming a chat or a contact re-cognifies nothing.
-- Files are named (file name, else the kind: `image`, `audio`, …), never downloaded.
+- Attachments are named (file name, else the kind: `image`, `audio`, …) and, when they are
+  in the window, read (see "Attachments").
 - Never synced: status updates, channels (newsletters) and broadcast lists.
 - Left out: a message with no text and no file; a message that opens with `@cognee`, which is
   talk to the Cognee assistant; and the assistant's own messages, which open with the line
   `*Cognee*` and are sent by the account itself. Reactions and poll votes are not messages.
+
+### Attachments
+
+An attachment is read when its message is at most `media_max_age_hours` old (default 48;
+the window is recomputed on every run, so raising it reads older attachments next time):
+
+| Kind (by mimetype) | Read by | Where its text goes |
+|---|---|---|
+| `image/*`, stickers too | the vision model (`LLM_MODEL` or `IMAGE_TRANSCRIBE_MODEL`) | the day's document, under the message |
+| `audio/*`, voice notes too | the speech model (`TRANSCRIPTION_MODEL`) | the day's document |
+| `video/*`, GIFs too | the video loader with `describe_frame`: the middle frame described, the audio track transcribed when there is one | the day's document |
+| anything else (PDF, Office, text) | pypdf for PDFs, the loader engine for the rest | a row of its own |
+
+A file's row: `id` `<chat id>:file:<message key>`, `title` `<file name> — <author>, <day>`,
+`content` `<file name>, sent by <author> on <day time> UTC`, a blank line and the text; the
+chat's node set and structure; `messages` the one message's facts. The day's document names
+the file. A file's text lives in its own row because a day's document is ingested again
+whenever its day changes.
+
+The outcome is stored with the message (`media.state`): `text`, `file`, `gone` (WhatsApp no
+longer has the file) or `unreadable` (a locked or damaged file, a scan with no text layer),
+and a message read again keeps it, so an attachment is downloaded and paid for once. What may
+pass is not stored and is tried again while the message is in the window: no LLM, no loader
+or no ffmpeg (both asked before downloading), a WAHA outage, a provider error (a provider's
+`400` too: it can be a configuration error), a file URL outside `/api/files/`.
+
+How a run reads them: the text pass is unchanged; a day with attachments to read is held and,
+after the walk, its attachments are read one at a time, newest day first, within what is left
+of `MAX_RUN_SECONDS`, `MEDIA_INTERVAL_SECONDS` (1 s) apart. A day is stored as it stands when
+the budget runs out or the walk was cut; its attachments are read by a later run. Only the
+path of WAHA's file URL is used, on the configured WAHA server with its key (WAHA names its
+container's own host); no redirect is followed; the file goes to a temporary directory and is
+removed after the conversion.
+
+Every download can make the linked phone fetch the file from WhatsApp, and WhatsApp restricts
+accounts that look automated: hence the window, the stored outcome, the checks before
+downloading, the pace, and the advice to keep WAHA's files at least as long as the window.
 
 ### Frozen names
 
 Permanent once anyone has synced, because a change re-extracts every chat on your LLM key or
 orphans documents: the provider and table prefix `whatsapp`, the row id, the column set
 (every column is hashed into a document's id), the node set names, the title format, the
-rendered text above, the command prefix `@cognee` and the marker `*Cognee*`.
+rendered text above (the attachment lines and the file row's format too), the command
+prefix `@cognee` and the marker `*Cognee*`.
 
 ## How sync works
 
@@ -148,9 +193,10 @@ account. A run against another session of the account drops `position`.
   `changed_chats` for one run. The run first re-checks every stored day of the marked chats,
   so the message goes even when WAHA no longer shows that day, and every later run leaves it
   out for as long as it stays in `excluded_messages`. A day left with no message is a
-  tombstone and its document is removed from memory.
-- **A chat**: put it in `excluded_chats`, by its number or its LID. Its stored days under
-  either id are removed and it is not read.
+  tombstone and its document is removed from memory, and so is the row of a file the message
+  carried.
+- **A chat**: put it in `excluded_chats`, by its number or its LID. Its stored days and file
+  rows under either id are removed and it is not read.
   Taking it out of the list syncs it again from whatever WAHA still holds.
 - `cognee.forget(data_id=...)` removes a document but not its staging row, so the next change
   to that day builds the document again (SDK-910, as for every connector).
@@ -161,6 +207,11 @@ account. A run against another session of the account drops `position`.
 unchanged), `deleted`, `moved` (rows stored under a LID moved to its number), `failed`,
 `requests`, plus on a run that stopped early one of
 `failed_budget`, `failed_unavailable`, `failed_auth`, `failed_session`.
+
+Attachments: `media_done` (read, or found gone or unreadable), `media_pending` (in the window
+and still to read), and what kept one from being read: `skipped_media_needs_llm`,
+`skipped_media_no_loader`, `failed_media_unavailable`, `failed_media_conversion`,
+`failed_media_location`. None of them fails the run.
 
 Before any row was emitted an outage, a rejected key and a session that is not `WORKING` (or
 is logged in to another account) raise instead, the last counted under `failed_session`: only
@@ -182,14 +233,22 @@ pairing the session again helps.
   (a pass cut by its budget moves the days it read, the rest on a later run).
 - **A sender stored by LID on a day WAHA no longer shows keeps the LID** in `messages`; the
   rendered name still resolves through the LID list.
+- **A file row stays under the chat id it was read under.** A file read while its chat was
+  known only by LID keeps that row when the chat moves to its number.
+- **Only attachments of messages WAHA still holds are read**: the download goes through
+  WAHA's message call. History media, `S3` and `POSTGRESQL` storage are not checked yet.
+- **A conversion cannot be interrupted**: one stuck provider call can outlast
+  `MAX_RUN_SECONDS`.
 - Messages are grouped by UTC day, not the account's local day.
 
 ## Privacy
 
 This reads the messages of every chat that is not excluded, including what other people
-wrote, the names of their authors and the names of attached files (never their content). The
-text goes to the configured LLM and embedding providers, and anyone with read access to the
-target dataset can see it through search. The staging database keeps the text and the
+wrote, the names of their authors and the names of attached files, and the content of the
+attachments in the window: images, frames of videos and voice notes go to the configured
+vision and speech models, files are converted locally. The text goes to the configured LLM
+and embedding providers, and anyone with read access to the target dataset can see it
+through search. The staging database keeps the text and the
 `messages` facts of every synced row until the chat is excluded or the staging copy is dropped.
 Errors and logs carry the route and a status, never the API key, a session name, a chat id or
 a response body.
@@ -214,6 +273,8 @@ To settle against a live WAHA with a test account, on NOWEB and on GOWS, before 
 
 ```bash
 pytest cognee/tests/unit/tasks/connectors/test_whatsapp_source.py \
+       cognee/tests/unit/tasks/connectors/test_whatsapp_source_media.py \
+       cognee/tests/unit/tasks/connectors/test_whatsapp_media.py \
        cognee/tests/unit/tasks/connectors/test_whatsapp_ids.py \
        cognee/tests/unit/tasks/connectors/test_whatsapp_client.py
 ```

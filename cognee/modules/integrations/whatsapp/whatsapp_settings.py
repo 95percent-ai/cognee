@@ -1,6 +1,8 @@
+from pydantic import Field
 from pydantic_settings import SettingsConfigDict
 
 from cognee.modules.integrations.base import IntegrationSettings
+from cognee.tasks.ingestion.connectors.whatsapp_media import MEDIA_MAX_AGE_HOURS
 
 
 class WhatsAppSettings(IntegrationSettings):
@@ -34,6 +36,11 @@ class WhatsAppSettings(IntegrationSettings):
     # Signs every webhook WAHA sends (X-Webhook-Hmac); one secret for all sessions,
     # since WAHA holds every session's key anyway. Env: WHATSAPP_WEBHOOK_HMAC_KEY
     webhook_hmac_key: str = ""
+
+    # Attachments of messages at most this many hours old are read: images described,
+    # audio and video transcribed, files converted. 0 reads none. Raising it reads older
+    # attachments on the next sync. Env: WHATSAPP_MEDIA_MAX_AGE_HOURS
+    media_max_age_hours: int = Field(default=MEDIA_MAX_AGE_HOURS, ge=0)
 
 
 whatsapp_settings = WhatsAppSettings()

@@ -58,6 +58,14 @@ from typing import Any
 from cognee.modules.integrations.google.api_retry import is_host_stop, with_google_retries
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion import dlt_utils
+from cognee.tasks.ingestion.connectors.file_text import (
+    LoaderUnavailableError,
+    UnreadableFileError,
+    load_with_loader_engine,
+    loader_registered,
+    no_loader_error,
+    read_pdf,
+)
 from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR
 
 logger = get_logger("google_drive_connector")
@@ -396,17 +404,6 @@ def _download_media(service: Any, file_id: str, *, check_active: Callable[[], No
         yield buffer
 
 
-class LoaderUnavailableError(Exception):
-    """The format's loader or a system dependency of it (LibreOffice) is not installed."""
-
-
-class UnreadableFileError(Exception):
-    """pypdf could not read the downloaded PDF (password protected, corrupt, or a feature it lacks).
-
-    The same bytes give the same answer, so a rerun cannot cure it until the file changes.
-    """
-
-
 # Failures a rerun in the same environment cannot cure, so they must not hold the Changes
 # cursor back. A full scan retries the files of a format without a loader, or of a legacy
 # Office format without LibreOffice, once it can be read, so installing it is enough to
@@ -417,20 +414,6 @@ _PERMANENT_REASONS = {
     UnreadableFileError: "failed_unreadable",
 }
 _PERMANENT_FAILURES = tuple(_PERMANENT_REASONS.values())
-
-
-def _read_pdf(media) -> str:
-    """pypdf works on bytes already downloaded, with no network and no state between calls, so
-    what it raises it raises again. What may pass is the environment: memory, the disk under the
-    spool, and ``cryptography`` for an AES file (pypdf's ``DependencyError``)."""
-    from pypdf.errors import DependencyError
-
-    try:
-        return _extract_pdf_text(media)
-    except (MemoryError, OSError, DependencyError):
-        raise
-    except Exception as exc:
-        raise UnreadableFileError(f"{type(exc).__name__}: {exc}") from exc
 
 
 @contextmanager
@@ -451,25 +434,6 @@ def _download_file(
                 check_active=check_active,
             )
         yield path
-
-
-def _no_loader_error(extension: str) -> LoaderUnavailableError:
-    return LoaderUnavailableError(
-        f"No cognee loader for '{extension}' files; they need the docling "
-        'or unstructured extra (pip install "cognee[docling]").'
-    )
-
-
-def _loader_registered(extension: str) -> bool:
-    """Whether a registered loader lists ``extension``, known before downloading the file."""
-    from cognee.infrastructure.loaders.get_loader_engine import get_loader_engine
-
-    engine = get_loader_engine()
-    wanted = extension.lstrip(".").lower()
-    return any(
-        wanted in (ext.lstrip(".").lower() for ext in engine.get_loader_info(name)["extensions"])
-        for name in engine.get_available_loaders()
-    )
 
 
 # Where the macOS installer puts LibreOffice, off PATH; Docling looks there too.
@@ -495,7 +459,7 @@ def _registered_loader_extensions() -> list[str]:
     return sorted(
         ext
         for ext in set(_LOADER_EXTENSIONS.values())
-        if _loader_registered(ext) and (libreoffice or ext not in _LEGACY_OFFICE_EXTENSIONS)
+        if loader_registered(ext) and (libreoffice or ext not in _LEGACY_OFFICE_EXTENSIONS)
     )
 
 
@@ -507,24 +471,6 @@ def _installed_packages_fingerprint() -> str:
     """
     packages = sorted(f"{dist.name}=={dist.version}" for dist in metadata.distributions())
     return hashlib.sha256("\n".join(packages).encode()).hexdigest()
-
-
-def _load_with_loader_engine(path: str) -> str:
-    """Convert a downloaded file to text with the loader ``add()`` would use."""
-    from cognee.infrastructure.loaders.get_loader_engine import get_loader_engine
-
-    engine = get_loader_engine()
-    if engine.get_loader(path, None) is None:
-        raise _no_loader_error(os.path.splitext(path)[1])
-    # dlt extracts on a worker thread, which has no event loop; a loop already running here
-    # (the inline path called from async code) fails the file as a transient error.
-    coroutine = engine.load_file(path, persist=False)
-    try:
-        return asyncio.run(coroutine)
-    except ImportError as exc:
-        raise LoaderUnavailableError(str(exc)) from exc
-    finally:
-        coroutine.close()  # a loop already running on this thread leaves it unawaited
 
 
 def extract_file_content(
@@ -552,20 +498,20 @@ def extract_file_content(
 
         if mime_type == PDF_MIME_TYPE:
             with _download_media(service, file_id, check_active=check_active) as media:
-                return _read_pdf(media)
+                return read_pdf(media)
 
         if mime_type in _LOADER_EXTENSIONS:
             extension = _LOADER_EXTENSIONS[mime_type]
             # A missing loader repeats on every full scan, so it must cost no download.
-            if not _loader_registered(extension):
-                raise _no_loader_error(extension)
+            if not loader_registered(extension):
+                raise no_loader_error(extension)
             if extension in _LEGACY_OFFICE_EXTENSIONS and not _libreoffice_available():
                 raise LoaderUnavailableError(
                     f"'{extension}' files are converted with LibreOffice; install it and "
                     "make sure soffice is on PATH."
                 )
             with _download_file(service, file_id, extension, check_active=check_active) as path:
-                return _load_with_loader_engine(path)
+                return load_with_loader_engine(path)
 
         if _is_plain_text(mime_type):
             with _download_media(service, file_id, check_active=check_active) as media:
@@ -603,13 +549,6 @@ def _decode(data) -> str:
     if isinstance(data, bytes):
         return data.decode("utf-8", errors="replace")
     return str(data)
-
-
-def _extract_pdf_text(stream) -> str:
-    from pypdf import PdfReader
-
-    reader = PdfReader(stream, strict=False)
-    return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 
 # ---------------------------------------------------------------------------

@@ -47,14 +47,20 @@ Design
   session after rows were emitted, stops the run cleanly: what was read is stored,
   ``cognee_sync_stats`` reports ``failed_<reason>``, and the next run resumes at
   ``position``. ``dlt`` rolls the state of a failed run back, so these never raise.
+* **Attachments** of messages at most ``media_max_age_hours`` old are read once and their
+  outcome stored with the message (see :mod:`.whatsapp_media`): an image, audio or video's
+  text goes into its day's document, a file becomes a row of its own
+  (``<chat id>:file:<message key>``). Days with attachments to read are held during the walk
+  and read after it, within the run's budget.
 * **The API key** lives in the client object only; errors carry the route and a status,
   never the key, a session name, a chat id or a response body.
 
 Privacy
 -------
 This reads the messages of every chat that is not excluded, the names of their authors and
-the names of attached files. The text goes to the configured LLM and embedding providers,
-and anyone with read access to the target dataset can see it.
+attached files, and the content of the attachments in the window (images, video frames and
+voice notes go to the configured vision and speech models). The text goes to the configured
+LLM and embedding providers, and anyone with read access to the target dataset can see it.
 """
 
 import json
@@ -62,7 +68,7 @@ import re
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any, NoReturn, TypedDict, cast
+from typing import Any, BinaryIO, NoReturn, TypedDict, cast
 from urllib.parse import quote, urlparse
 
 from cognee.shared.logging_utils import get_logger
@@ -78,6 +84,21 @@ from cognee.tasks.ingestion.connectors.whatsapp_ids import (
     message_key,
     normalize_jid,
     stated_pairs,
+)
+from cognee.tasks.ingestion.connectors.whatsapp_media import (
+    FILES_ROUTE,
+    MEDIA_INTERVAL_SECONDS,
+    MEDIA_MAX_AGE_HOURS,
+    LocalMediaReader,
+    MediaReader,
+    MediaRecord,
+    attachment_lines,
+    file_extension,
+    file_row_id,
+    is_pending,
+    media_record,
+    settle,
+    with_outcome,
 )
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
@@ -139,6 +160,7 @@ _RecordBase = TypedDict("_RecordBase", {"id": str, "ts": int, "from": str, "me":
 class MessageRecord(_RecordBase, total=False):
     files: list[str]
     reply: ReplyRecord
+    media: MediaRecord
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +259,43 @@ class WahaClient:
             check_active=check_active,
             sleep=self._sleep,
         )
+
+    def download(
+        self, path: str, target: BinaryIO, *, check_active: Callable[[], None] | None = None
+    ) -> None:
+        """Stream the file WAHA serves at ``path`` (a path on this server, under
+        ``/api/files/``) into ``target``, retrying a 5xx and a network error. Errors name
+        ``FILES_ROUTE``, never the path, which carries the session and a message id."""
+        if check_active is not None:
+            check_active()
+        with_retries(
+            lambda: self._download_attempt(path, target),
+            retry_on=(WahaUnavailableError,),
+            delay=lambda error, number: 2**number,
+            attempts=_ATTEMPTS,
+            check_active=check_active,
+            sleep=self._sleep,
+        )
+
+    def _download_attempt(self, path: str, target: BinaryIO) -> None:
+        import httpx
+
+        target.seek(0)
+        target.truncate()
+        try:
+            # No redirect is followed: the request carries the key.
+            with (
+                httpx.Client(transport=self._transport, timeout=_TIMEOUT) as http,
+                http.stream(
+                    "GET", self._base_url + path, headers={"X-Api-Key": self._api_key}
+                ) as response,
+            ):
+                error = error_for_status(FILES_ROUTE, response.status_code)
+                if error is not None:
+                    raise error
+                target.writelines(response.iter_bytes())
+        except httpx.HTTPError as exc:
+            raise WahaUnavailableError(FILES_ROUTE, f"unreachable_{type(exc).__name__}") from None
 
     def _attempt(self, route: str, params: Mapping[str, Any], path: dict[str, str]) -> Any:
         import httpx
@@ -378,6 +437,9 @@ def to_record(
     record: MessageRecord = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
     if files:
         record["files"] = files
+    media = media_record(message)
+    if media:
+        record["media"] = media
     reply = message.get("replyTo")
     if isinstance(reply, dict) and (reply.get("body") or reply.get("id")):
         record["reply"] = {
@@ -425,10 +487,18 @@ def merge_day(
     A message read again replaces its stored record (an edit); one that is only stored
     stays (WAHA not showing it means nothing); one in ``excluded`` goes. Every sender id is
     re-keyed with ``resolve``, so a number learned since the row was stored lands in it.
+    A message read again keeps the outcome its attachment had (``with_outcome``).
     """
+    before = {record["id"]: record for record in [*adopted, *stored]}
     merged = {
         record["id"]: canonical_record(record, resolve)
-        for record in [*adopted, *stored, *read.values()]
+        for record in [
+            *before.values(),
+            *(
+                cast(MessageRecord, with_outcome(record, before.get(record["id"])))
+                for record in read.values()
+            ),
+        ]
     }
     after = sorted(
         (record for key, record in merged.items() if key not in excluded),
@@ -455,8 +525,7 @@ def render_row(
             quoted = f': "{reply["text"]}"' if reply.get("text") else ""
             whom = f" to {name_of(reply['from'])}" if reply.get("from") else ""
             lines.append(f"In reply{whom}{quoted}")
-        if record.get("files"):
-            lines.append(f"Attached: {', '.join(record['files'])}")
+        lines.extend(attachment_lines(record))
         return "\n".join(lines)
 
     first = records[0]
@@ -468,6 +537,33 @@ def render_row(
         "content": "\n\n".join(map(block, records)),
         "url": None,  # WhatsApp has no link to a message
         "messages": _dumps(records),
+        "_deleted": False,
+        NODE_SET_COLUMN: [f"whatsapp:chat:{chat}", f"whatsapp:{chat_kind(chat)}"],
+        STRUCTURE_COLUMN: {"ancestors": [container]},
+    }
+
+
+def render_file_row(
+    chat: Jid,
+    record: MessageRecord,
+    text: str,
+    *,
+    name_of: Callable[[str], str],
+    chat_name: str,
+) -> dict[str, Any]:
+    """The document of a file sent in a chat: who sent it when, then its text. The day's
+    document names the file; its text lives here, so a long file is not ingested again
+    each time its day changes."""
+    media = record.get("media") or {}
+    name = media.get("name") or ", ".join(record.get("files", [])) or "file"
+    author = name_of(record["from"])
+    container = {"kind": "whatsapp_chat", "id": chat} | ({"name": chat_name} if chat_name else {})
+    return {
+        "id": file_row_id(chat, record["id"]),
+        "title": f"{name} — {author}, {_day(record['ts'])}",
+        "content": f"{name}, sent by {author} on {_when(record['ts'])}\n\n{text}",
+        "url": None,
+        "messages": _dumps([record]),
         "_deleted": False,
         NODE_SET_COLUMN: [f"whatsapp:chat:{chat}", f"whatsapp:{chat_kind(chat)}"],
         STRUCTURE_COLUMN: {"ancestors": [container]},
@@ -507,6 +603,11 @@ class _Staging:
         """``id -> messages`` of every stored day of ``chat``."""
         escaped = "".join(f"!{char}" if char in "!%_" else char for char in chat)
         return self._select("id LIKE :prefix ESCAPE '!'", {"prefix": f"{escaped}{_DAY_MARK}%"})
+
+    def file_rows(self, chat: str) -> dict[str, str]:
+        """``id -> messages`` of every stored file row of ``chat``."""
+        escaped = "".join(f"!{char}" if char in "!%_" else char for char in chat)
+        return self._select("id LIKE :prefix ESCAPE '!'", {"prefix": f"{escaped}:file:%"})
 
     def lid_row_ids(self) -> set[str]:
         """The ids of the rows stored under a LID: the ones a known number moves."""
@@ -572,6 +673,10 @@ class _Walker:
         excluded_chats: Collection[str] | None = None,
         excluded_messages: Mapping[str, Collection[str]] | None = None,
         changed_chats: set[str] | None = None,
+        media_max_age_hours: int = MEDIA_MAX_AGE_HOURS,
+        media_reader: MediaReader | None = None,
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.client = client
         self.page_size = page_size
@@ -605,6 +710,18 @@ class _Walker:
         self.buffer: dict[ChatDay, dict[str, MessageRecord]] = {}
         # Row ids this run already yielded: one row per id and load.
         self.emitted: set[str] = set()
+        # Attachments: the window, what reads them, and the days held for them until the
+        # walk is done, newest first: (chat, day, merged records, changed by the merge).
+        self.media_max_age_hours = media_max_age_hours
+        self.reader = media_reader or LocalMediaReader()
+        self.now = now()
+        self.sleep = sleep
+        self.held: list[tuple[Jid, str, list[MessageRecord], bool]] = []
+        # The messages read in this run that have an attachment: key -> (the chat as WAHA
+        # names it, WAHA's message id). Only these can be fetched.
+        self.sources: dict[str, tuple[str, str]] = {}
+        self.downloads = 0
+        self.file_text = ""
 
     # -- requests ----------------------------------------------------------
     def _progressed(self) -> bool:
@@ -744,8 +861,11 @@ class _Walker:
         record = to_record(
             message, ts, key, chat=chat, account_id=self.account_id, canonical=self._canonical
         )
-        if record is not None:
-            self.buffer.setdefault((chat, _day(ts)), {})[key] = record
+        if record is None:
+            return
+        self.buffer.setdefault((chat, _day(ts)), {})[key] = record
+        if record.get("media"):
+            self.sources[key] = (str(message.get("from")), str(message.get("id")))
 
     # -- merging and rendering ------------------------------------------------
     def _rekey_buffer(self) -> None:
@@ -787,6 +907,11 @@ class _Walker:
             self.emitted.add(old)
             self.stats["moved"] += 1
             yield {"id": old, "_deleted": True}
+        if any(self._pending(record) for record in records):
+            # Reserved: read and yielded after the walk (``_emit_held``).
+            self.emitted.add(key)
+            self.held.append((chat, day, records, changed))
+            return
         if not changed:
             self.stats["skipped"] += 1
             return
@@ -801,6 +926,101 @@ class _Walker:
         self.emitted.add(key)
         self.stats["emitted"] += 1
         yield render_row(chat, day, records, name_of=self._name, chat_name=self._chat_name(chat))
+
+    # -- attachments ---------------------------------------------------------
+    def _count(self, counter: str) -> None:
+        self.stats[counter] = self.stats.get(counter, 0) + 1
+
+    def _pending(self, record: MessageRecord) -> bool:
+        """An attachment this run can read: in the window, no outcome stored, and its
+        message read from WAHA in this run."""
+        return record["id"] in self.sources and is_pending(
+            record, self.now, self.media_max_age_hours
+        )
+
+    def _read_media(self, record: MessageRecord) -> MediaRecord | None:
+        """Read one attachment; the media record with its outcome, or ``None`` when it is
+        still to be read. Returns a file's text through ``self.file_text``."""
+        media = record["media"]
+        missing = self.reader.missing(media, file_extension(media))
+        if missing:
+            self._count(missing)
+            return None
+        if self.downloads:
+            self.sleep(MEDIA_INTERVAL_SECONDS)
+        self.downloads += 1
+        self.stats["requests"] += 1
+        chat, message_id = self.sources[record["id"]]
+        result = settle(
+            self.client,
+            self.reader,
+            media,
+            session=self.session,
+            chat=chat,
+            message_id=message_id,
+            check_active=self.check_active,
+        )
+        self._count(result.counter)
+        self.file_text = result.file_text
+        return result.media
+
+    def _emit_held(self, *, read: bool) -> Iterator[dict[str, Any]]:
+        """Yield the held days, newest first, each with the rows of its files.
+
+        With ``read``, their attachments are read first, one at a time, while the run's
+        budget lasts; what is left stays to be read by a later run (``media_pending``). A
+        cut run yields the days as they stand. A lost session or key stops the reading and
+        cuts the run once every held day is yielded.
+        """
+        cut: str | None = None
+        if self.held:
+            # Before reading: names count against the budget the reading may use up.
+            self._load_names()
+        for chat, day, records, changed in sorted(
+            self.held, key=lambda held: (held[1], held[0]), reverse=True
+        ):
+            updated: list[MessageRecord] = []
+            files: list[tuple[MessageRecord, str]] = []
+            for record in records:
+                if read and cut is None and self._pending(record):
+                    if self.clock() >= self.deadline:
+                        read = False
+                    else:
+                        try:
+                            media = self._read_media(record)
+                        except WahaAuthError:
+                            cut = "auth"
+                            media = None
+                        except WahaSessionError:
+                            cut = "session"
+                            media = None
+                        if media is not None:
+                            record = cast(MessageRecord, {**record, "media": media})
+                            changed = True
+                            if self.file_text:
+                                files.append((record, self.file_text))
+                if self._pending(record):
+                    self._count("media_pending")
+                updated.append(record)
+            if not changed:
+                self.stats["skipped"] += 1
+                continue
+            self._load_names()
+            self.stats["emitted"] += 1
+            yield render_row(
+                chat, day, updated, name_of=self._name, chat_name=self._chat_name(chat)
+            )
+            for record, text in files:
+                key = file_row_id(chat, record["id"])
+                if key not in self.emitted:
+                    self.emitted.add(key)
+                    self.stats["emitted"] += 1
+                    yield render_file_row(
+                        chat, record, text, name_of=self._name, chat_name=self._chat_name(chat)
+                    )
+        self.held = []
+        if cut:
+            raise _CutShort(cut)
 
     def _flush(self, done: Callable[[str], bool]) -> Iterator[dict[str, Any]]:
         """Merge and yield every buffered day ``done`` says the walk has left."""
@@ -832,7 +1052,8 @@ class _Walker:
         known = self._known()
         for chat in sorted(self.excluded_chats):
             for alias in sorted(known.aliases(Jid(chat))):
-                for key in sorted(self.staging.chat_rows(alias)):
+                rows = {**self.staging.chat_rows(alias), **self.staging.file_rows(alias)}
+                for key in sorted(rows):
                     if key in self.emitted:
                         continue
                     self.lid_rows.discard(key)
@@ -842,6 +1063,14 @@ class _Walker:
         for chat in sorted(self.changed):
             target = known.resolve(Jid(chat))
             if not self._is_excluded(target):
+                # The row of a file sent in a message taken out of memory goes with it.
+                excluded = self._excluded_in(target)
+                for alias in sorted(known.aliases(target)):
+                    for key in sorted(self.staging.file_rows(alias)):
+                        if key.rsplit(":file:", 1)[1] in excluded and key not in self.emitted:
+                            self.emitted.add(key)
+                            self.stats["deleted"] += 1
+                            yield {"id": key, "_deleted": True}
                 days = {
                     split_row_id(key)[1]
                     for alias in known.aliases(target)
@@ -937,9 +1166,14 @@ class _Walker:
         named = [*self.excluded_chats, *self.excluded, *self.changed]
         if self.lid_rows or any(is_lid(jid) for jid in named):
             self._directory()
-        yield from self._sweep()
-        yield from self._walk()
-        yield from self._move_rest()
+        try:
+            yield from self._sweep()
+            yield from self._walk()
+            yield from self._move_rest()
+        except _CutShort:
+            yield from self._emit_held(read=False)
+            raise
+        yield from self._emit_held(read=True)
 
 
 def _iter_rows(
@@ -957,6 +1191,10 @@ def _iter_rows(
     excluded_chats: Collection[str] | None = None,
     excluded_messages: Mapping[str, Collection[str]] | None = None,
     changed_chats: set[str] | None = None,
+    media_max_age_hours: int = MEDIA_MAX_AGE_HOURS,
+    media_reader: MediaReader | None = None,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Iterator[dict[str, Any]]:
     """Yield the changed rows of an account. Pure of dlt, so tests drive it with a dict."""
     walker = _Walker(
@@ -973,6 +1211,10 @@ def _iter_rows(
         excluded_chats=excluded_chats,
         excluded_messages=excluded_messages,
         changed_chats=changed_chats,
+        media_max_age_hours=media_max_age_hours,
+        media_reader=media_reader,
+        now=now,
+        sleep=sleep,
     )
     try:
         yield from walker.rows()
@@ -1007,6 +1249,7 @@ def whatsapp_source(
     excluded_chats: Collection[str] | None = None,
     excluded_messages: Mapping[str, Collection[str]] | None = None,
     changed_chats: set[str] | None = None,
+    media_max_age_hours: int = MEDIA_MAX_AGE_HOURS,
 ):
     """Return a ``dlt`` resource that yields one WhatsApp account's chats for ``remember``.
 
@@ -1032,6 +1275,10 @@ def whatsapp_source(
         changed_chats: Chats whose stored days are checked against ``excluded_messages``
             in this run even where WAHA no longer shows them. The run removes each chat
             from the set once it is done; what is left is the host's to keep.
+        media_max_age_hours: Attachments of messages at most this old are read (images
+            described, audio and video transcribed, files converted; see
+            :mod:`.whatsapp_media`); ``0`` reads none. Reading needs a configured LLM for
+            images, audio and video, and ffmpeg for video.
 
     Returns:
         A ``dlt`` resource configured with ``primary_key="id"``,
@@ -1055,6 +1302,10 @@ def whatsapp_source(
         )
     if service is None and not (base_url and api_key):
         raise ValueError("whatsapp_source needs a service, or a base_url and an api_key")
+    if isinstance(media_max_age_hours, bool) or not isinstance(media_max_age_hours, int):
+        raise ValueError("media_max_age_hours must be a whole number of hours")
+    if media_max_age_hours < 0:
+        raise ValueError("media_max_age_hours cannot be negative")
 
     # Built here so a malformed URL or key fails at construction, and the closure holds
     # the client, not the raw key.
@@ -1089,6 +1340,7 @@ def whatsapp_source(
             excluded_chats=excluded_chats,
             excluded_messages=excluded_messages,
             changed_chats=changed_chats,
+            media_max_age_hours=media_max_age_hours,
         )
         yield from dlt_utils.guarded_rows(rows, check_active)
 

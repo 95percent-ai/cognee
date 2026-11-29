@@ -3,6 +3,8 @@
 Everything goes through ``httpx`` with a mocked transport; no WAHA server is needed.
 """
 
+import io
+
 import httpx
 import pytest
 
@@ -16,6 +18,7 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     WahaUnavailableError,
     build_whatsapp_service,
 )
+from cognee.tasks.ingestion.connectors.whatsapp_media import FILES_ROUTE
 
 KEY = "waha-secret-key-123"
 BASE = "http://waha.internal:3000"
@@ -201,3 +204,47 @@ def test_a_key_that_cannot_be_a_header_is_refused_without_echoing_it(key):
 
 def test_the_service_builder_returns_a_client():
     assert isinstance(build_whatsapp_service(BASE, KEY), WahaClient)
+
+
+# --- downloading an attachment ---
+
+FILE_PATH = f"/api/files/{SESSION}/AC847C1DE23C5AD2E9E6246355099D4D.oga"
+
+
+def test_a_download_streams_the_file_with_the_key_in_a_header():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=b"OggS voice")
+
+    target = io.BytesIO()
+    _client(handler).download(FILE_PATH, target)
+    assert target.getvalue() == b"OggS voice"
+    assert seen[0].url.path == FILE_PATH and seen[0].headers["X-Api-Key"] == KEY
+    assert seen[0].url.host == "waha.internal"  # the configured server, whatever WAHA named
+
+
+def test_a_download_retried_after_a_5xx_holds_only_the_last_answer():
+    answers = iter([httpx.Response(503, content=b"half"), httpx.Response(200, content=b"whole")])
+    target = io.BytesIO()
+    _client(lambda request: next(answers)).download(FILE_PATH, target)
+    assert target.getvalue() == b"whole"
+
+
+def test_a_download_follows_no_redirect_and_its_errors_name_no_path():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://elsewhere.example/x"})
+
+    with pytest.raises(WahaAPIError) as raised:
+        _client(handler).download(FILE_PATH, io.BytesIO())
+    message = str(raised.value)
+    assert raised.value.route == FILES_ROUTE
+    assert SESSION not in message and "AC847C1D" not in message and KEY not in message
+
+
+def test_a_file_waha_no_longer_holds_is_an_error_and_a_lost_key_is_typed():
+    with pytest.raises(WahaAPIError, match="http_404"):
+        _client(lambda request: httpx.Response(404)).download(FILE_PATH, io.BytesIO())
+    with pytest.raises(WahaAuthError):
+        _client(lambda request: httpx.Response(401)).download(FILE_PATH, io.BytesIO())

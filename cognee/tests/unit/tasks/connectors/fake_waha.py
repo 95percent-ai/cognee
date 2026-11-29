@@ -19,6 +19,7 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     SESSION_ROUTE,
     WahaAPIError,
 )
+from cognee.tasks.ingestion.connectors.whatsapp_media import FILES_ROUTE, MESSAGE_ROUTE
 
 SESSION = "cognee_test"
 ACCOUNT = "12025550100@c.us"
@@ -41,6 +42,11 @@ class FakeWaha:
         self.groups: dict[str, str] = {}
         self.lids: dict[str, str] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        # Attachments: full message id -> the ``media`` the message call answers with
+        # ``downloadMedia=true``; file path -> bytes; the paths downloaded, in order.
+        self.media_answers: dict[str, dict[str, Any]] = {}
+        self.files: dict[str, bytes] = {}
+        self.downloads: list[str] = []
         # route -> [calls still answered, exception raised on every call after them]
         self.failures: dict[str, list] = {}
 
@@ -88,6 +94,33 @@ class FakeWaha:
         if hidden:
             self.hidden.add(full_id)
         return full_id
+
+    def attach(
+        self,
+        full_id: str,
+        mimetype: str,
+        content: bytes = b"bytes",
+        *,
+        filename: str | None = None,
+        answer: dict[str, Any] | None = None,
+    ) -> str:
+        """Give a stored message an attachment, as NOWEB lists it (no URL without
+        ``downloadMedia``) and as the message call answers once it downloaded it. Returns
+        the path WAHA serves the file at."""
+        key = full_id.split("_")[2]
+        extension = {"audio/ogg; codecs=opus": ".oga", "application/pdf": ".pdf"}.get(
+            mimetype, "." + mimetype.split("/")[1].split(";")[0]
+        )
+        path = f"/api/files/{SESSION}/{key}{extension}"
+        self.messages[full_id]["hasMedia"] = True
+        self.messages[full_id]["media"] = {"url": None, "mimetype": mimetype, "filename": filename}
+        self.media_answers[full_id] = answer or {
+            "url": f"http://localhost:3000{path}",
+            "mimetype": mimetype,
+            "filename": filename,
+        }
+        self.files[path] = content
+        return path
 
     def edit(self, full_id: str, text: str) -> None:
         self.messages[full_id]["body"] = text
@@ -149,10 +182,30 @@ class FakeWaha:
             return self._page(list(self.contacts.values()), params)
         if route == GROUPS_ROUTE:
             return self._groups()
+        if route == MESSAGE_ROUTE:
+            assert params.get("downloadMedia") == "true"
+            message = self.messages.get(path["message"])
+            if message is None:
+                raise WahaAPIError(route, "http_404")
+            return {**message, "media": self.media_answers.get(path["message"])}
         if route == LIDS_ROUTE:
             listed = [{"lid": lid, "pn": number} for lid, number in sorted(self.lids.items())]
             return self._page(listed, params)
         raise AssertionError(f"FakeWaha has no route {route}")
+
+    def download(self, path: str, target, *, check_active=None) -> None:
+        if check_active is not None:
+            check_active()
+        self.calls.append((FILES_ROUTE, {"path": path}))
+        failure = self.failures.get(FILES_ROUTE)
+        if failure is not None:
+            if failure[0] <= 0:
+                raise failure[1]
+            failure[0] -= 1
+        if path not in self.files:
+            raise WahaAPIError(FILES_ROUTE, "http_404")
+        self.downloads.append(path)
+        target.write(self.files[path])
 
     def _session(self, name: str) -> dict[str, Any]:
         if name != SESSION:
@@ -199,6 +252,10 @@ class FakeStaging:
 
     def chat_rows(self, chat: str) -> dict[str, str]:
         prefix = f"{chat}:day:"
+        return {key: value for key, value in self.stored.items() if key.startswith(prefix)}
+
+    def file_rows(self, chat: str) -> dict[str, str]:
+        prefix = f"{chat}:file:"
         return {key: value for key, value in self.stored.items() if key.startswith(prefix)}
 
     def lid_row_ids(self) -> set[str]:
