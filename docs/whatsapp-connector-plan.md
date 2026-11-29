@@ -21,7 +21,7 @@ into the PR title).
 | 4. Events: verifier, routing, revokes; remembered copies | Not started. The adapter has no `webhook_verifier` yet, so `/api/v1/integrations/whatsapp/events` answers 404 |
 | 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
 | 6. Docs, examples READMEs, frontend | Not started |
-| 7. Media: the content of attachments | Not started. Added to the plan on 2026-11-28 (section 7) and changed on 2026-11-29 (see "Changes to section 7"). It needs two things outside the connector first: xAI as an LLM provider and a video loader option that describes a middle frame |
+| 7. Media: the content of attachments | Done on 2026-11-30, with section 7 as changed on 2026-11-29 (see "Changes to section 7"), and run on the paired account ("Live run of 2026-11-30"). Built with it: xAI as an LLM provider, the video loader's `describe_frame`, Drive's file helpers moved to `file_text.py` |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -684,6 +684,31 @@ photo with a caption, a PDF, a looping clip, a voice note and a short video. NOW
     for xAI and retried.
 - Not checked: history media (the account had none), a failure's `media.error`, `S3` and
   `POSTGRESQL` storage, stickers proper, view-once messages.
+
+### Live run of 2026-11-30
+
+The source with attachments on, against the paired NOWEB account, through
+`cognee.remember` with `LLM_PROVIDER=xai`, `LLM_MODEL=xai/grok-4.7` (low reasoning), xAI's
+speech model and OpenRouter's `qwen3-embedding-8b` for embeddings. Before it, the WAHA
+container was recreated with `WHATSAPP_FILES_LIFETIME=0` and
+`WHATSAPP_RESTART_ALL_SESSIONS=True`: the session came back `WORKING` in 7 s from its stored
+keys, with no QR code, and WAHA sent `STARTING`, `WORKING`, `WORKING` and replayed no old
+message (spike item 8, the reconnect half).
+
+- **First sync**: 95 s, `scanned` 11, `emitted` 2 (the day's document and the PDF's row),
+  `media_done` 5, nothing failed. WAHA's log shows one download per attachment.
+- **The day's document** holds the photo's description (including the Hebrew text in it),
+  the looping clip's middle frame (the clip has no sound, so frame only), the voice note's
+  transcript, the video's middle frame, and names the PDF; the PDF's text (3 pages,
+  Cyrillic, about 5,600 characters) is in its own row.
+- **Second sync**: 10 s, `emitted` 0, `skipped` 1, and no download in WAHA's log.
+- **`recall`** answered four questions correctly from the graph: what the voice note says,
+  what the photo shows, what the PDF is about, what the videos show.
+- Seen on the way: the short video's audio track gave no text (it has an AAC track); the
+  vision model read the photo's right-to-left text in a different order on two calls;
+  `HUGGINGFACE_TOKENIZER` does not reach the LiteLLM embedding engine, so chunks of this
+  embedding model are counted with TikToken (an existing limit, not this connector's).
+- Not captured: the cost xAI charged for the run.
 
 ### Still open
 
