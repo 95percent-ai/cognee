@@ -109,7 +109,7 @@ Four flags trade memory features for speed. Know what each turns off before flip
 
 ### LLM Provider Configuration
 
-Supported providers: OpenAI (default), Azure OpenAI, Google Gemini, Anthropic, AWS Bedrock, Ollama, LM Studio, Custom (OpenAI-compatible APIs)
+Supported providers: OpenAI (default), Azure OpenAI, Google Gemini, Anthropic, xAI (Grok), AWS Bedrock, Ollama, LM Studio, Custom (OpenAI-compatible APIs)
 
 #### OpenAI (Recommended - Minimal Setup)
 ```bash
@@ -140,6 +140,25 @@ LLM_PROVIDER="anthropic"
 LLM_MODEL="claude-sonnet-5-5"
 LLM_API_KEY="your_anthropic_api_key"
 ```
+
+#### xAI Grok (no extra required)
+```bash
+LLM_PROVIDER="xai"
+LLM_MODEL="grok-4.7"                 # or xai/grok-4.7 alone, which names the provider
+LLM_API_KEY="your_xai_api_key"
+#LLM_ARGS='{"reasoning_effort": "low"}'  # the model's default effort is high
+# Embeddings: xAI has none, so configure another provider (cognee refuses to start
+# ingestion without one), e.g. OpenRouter:
+EMBEDDING_PROVIDER="openrouter"
+EMBEDDING_MODEL="openrouter/qwen/qwen3-embedding-8b"
+EMBEDDING_API_KEY="your_openrouter_api_key"
+EMBEDDING_DIMENSIONS=1536
+```
+Images are described by `LLM_MODEL` (or `IMAGE_TRANSCRIBE_MODEL`). Audio, and the audio track
+of a video, is transcribed by xAI's speech model `xai/grok-voice-transcribe-2.0`, which is the
+default transcription model for this provider when `TRANSCRIPTION_MODEL` is unset. It has no
+time segments, so a video transcript carries no `[HH:MM:SS]` marks. xAI has no video
+understanding.
 
 #### Ollama (Local - requires ollama extra)
 ```bash

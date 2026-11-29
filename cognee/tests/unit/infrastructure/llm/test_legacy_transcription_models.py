@@ -27,8 +27,11 @@ PROVIDERS = [
     ("gemini", "gemini/gemini-2.0-flash", "gemini/gemini-2.5-pro", None),
     ("mistral", "mistral/mistral-small", "mistral/pixtral-12b-2409", "mistralai"),
     ("anthropic", "claude-3-5-haiku-20241022", "claude-3-5-sonnet-20241022", "anthropic"),
+    ("xai", "xai/grok-4.7", "xai/grok-4.3", None),
 ]
 IDS = [row[0] for row in PROVIDERS]
+# Providers whose own speech model replaces whisper-1 when TRANSCRIPTION_MODEL is unset.
+OWN_SPEECH_MODEL = {"xai": "xai/grok-voice-transcribe-2.0"}
 
 
 def _client(provider: str, model: str, **overrides):
@@ -98,7 +101,9 @@ def test_transcription_model_reaches_every_legacy_adapter(provider, model, image
 
     adapter = _client(provider, model, transcription_model="speech-model-under-test")
 
-    assert adapter.transcription_model == "speech-model-under-test"
+    # The xAI adapter qualifies a bare name for litellm, as the default path does.
+    prefix = "xai/" if provider == "xai" else ""
+    assert adapter.transcription_model == f"{prefix}speech-model-under-test"
     assert adapter.model != adapter.transcription_model
 
 
@@ -106,12 +111,13 @@ def test_transcription_model_reaches_every_legacy_adapter(provider, model, image
 def test_default_transcription_model_is_whisper_1_everywhere(
     provider, model, image_model, requires
 ):
-    """The config default must reach every adapter, not only OpenAI and Azure."""
+    """The config default must reach every adapter, not only OpenAI and Azure; a
+    provider with a speech model of its own gets that one instead."""
     _skip_without(requires, provider)
 
     adapter = _client(provider, model)
 
-    assert adapter.transcription_model == "whisper-1"
+    assert adapter.transcription_model == OWN_SPEECH_MODEL.get(provider, "whisper-1")
 
 
 def test_ollama_strips_the_provider_prefix_from_the_transcription_model():

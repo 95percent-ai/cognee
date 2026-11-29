@@ -750,6 +750,7 @@ async def test_azure_managed_identity_budget_rejection_converts_when_fallback_al
         ("ollama.adapter", "OllamaAPIAdapter", "create_transcript"),
         ("ollama.adapter", "OllamaAPIAdapter", "transcribe_image"),
         ("mistral.adapter", "MistralAdapter", "create_transcript"),
+        ("xai.adapter", "XAIAdapter", "create_transcript"),
     ],
 )
 def test_media_decorators_use_the_shared_retry_condition(module_path, class_name, method_name):

@@ -18,6 +18,7 @@ class ModelName(Enum):
     gemini = "gemini"
     mistral = "mistral"
     bedrock = "bedrock"
+    xai = "xai"
 
 
 class LLMConfig(BaseModel):
@@ -82,6 +83,10 @@ def get_settings() -> SettingsDict:
         {
             "value": "bedrock",
             "label": "Bedrock",
+        },
+        {
+            "value": "xai",
+            "label": "xAI",
         },
     ]
 
@@ -183,6 +188,16 @@ def get_settings() -> SettingsDict:
                         {
                             "value": "eu.amazon.nova-lite-v1:0",
                             "label": "Amazon Nova Lite",
+                        },
+                    ],
+                    "xai": [
+                        {
+                            "value": "grok-4.7",
+                            "label": "Grok 4.7",
+                        },
+                        {
+                            "value": "grok-4.3",
+                            "label": "Grok 4.3",
                         },
                     ],
                 },
