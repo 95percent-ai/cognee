@@ -13,8 +13,8 @@ extraction like any other text.
 
 > **Run against a live WAHA server only in part.** Direct chats, attachments and a group
 > with the account's own messages ran against WAHA 2026.10.1 on NOWEB with a paired account
-> (2026-11-29 and 30), and so did a reply, a mention and a poll in a direct chat. Forwards,
-> disappearing messages and other members' messages in a group, and everything on GOWS, were
+> (2026-11-29 and 30), and so did a reply, a mention, a poll and a forward in a direct chat.
+> Disappearing messages and other members' messages in a group, and everything on GOWS, were
 > written from WAHA's code and are tested against an in-memory WAHA.
 > "Pending verification" below lists what a real server still has to confirm. Row ids,
 > columns, node set names and the rendered text are frozen only once that is done.
@@ -329,11 +329,10 @@ To settle against a live WAHA with a test account, on NOWEB and on GOWS, before 
 4. GOWS: where a message states the other form of its ids (NOWEB: `_data.key.*Alt`, seen
    live on 2026-11-29, with the chat read as `…@lid`).
 5. The group name fields per engine; the contact fields on GOWS.
-6. NOWEB: where a message marks a forward (`contextInfo.isForwarded`), the
-   `ephemeralMessage` wrapper of a disappearing message, and another member's message in a
-   group. Read from WAHA's code. Seen live on 2026-11-30, in a direct chat: a mention
-   (`contextInfo.mentionedJid`, the account named by its LID) and a poll
-   (`pollCreationMessageV3`). Seen in a group with only the account's own messages: the push name
+6. NOWEB: the `ephemeralMessage` wrapper of a disappearing message, and another member's
+   message in a group. Read from WAHA's code. Seen live on 2026-11-30, in a direct chat: a
+   mention (`contextInfo.mentionedJid`, the account named by its LID), a forward
+   (`contextInfo.isForwarded`) and a poll (`pollCreationMessageV3`). Seen in a group with only the account's own messages: the push name
    (`_data.pushName`), the group's name and node sets, the account's own LID as the sender
    (stored as the account's number, since the message is `fromMe`), and attachments.
 7. GOWS: the same (`mentionedJID`), and the push name (`_data.Info.PushName`).

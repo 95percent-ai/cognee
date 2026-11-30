@@ -22,7 +22,7 @@ into the PR title).
 | 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
 | 6. Docs, examples READMEs, frontend | Not started |
 | 7. Media: the content of attachments | Done on 2026-11-30, with section 7 as changed on 2026-11-29 (see "Changes to section 7"), and run on the paired account ("Live run of 2026-11-30"). Built with it: xAI as an LLM provider, the video loader's `describe_frame`, Drive's file helpers moved to `file_text.py` |
-| 8. Groups: what a group's day says | Done on 2026-11-30 against the in-memory WAHA, both engine shapes ("Groups (2026-11-30)"). Run on a real group the same day, with the account's own messages only ("Live run on a group"); a reply, a mention and a poll then ran live in a direct chat. A forward, a disappearing message and another member's message in a group are not yet seen live |
+| 8. Groups: what a group's day says | Done on 2026-11-30 against the in-memory WAHA, both engine shapes ("Groups (2026-11-30)"). Run on a real group the same day, with the account's own messages only ("Live run on a group"); a reply, a mention, a poll and a forward then ran live in a direct chat. A disappearing message and another member's message in a group are not yet seen live |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -235,8 +235,12 @@ number, `pushName` set, no wrapper:
 - **The message sent as a forward** carries no forward flag: its `contextInfo` is
   `{"pairedMediaType": 0}`, with no `isForwarded` and no `forwardingScore`. It is rendered
   as an ordinary message, which is right for what WAHA holds. How it was sent is not known
-  (text shared or pasted from another app is not a forward), so `isForwarded` is still
-  unseen.
+  (text shared or pasted from another app is not a forward).
+- **A forward**, sent afterwards with WhatsApp's Forward action (again into the direct
+  chat): `extendedTextMessage.contextInfo` is
+  `{"forwardingScore": 1, "isForwarded": true, "pairedMediaType": 0}`, as read from WAHA's
+  code. Stored as `forwarded` and rendered with a `Forwarded` line. Asked whether the
+  forwarded text was the forwarder's own statement, `recall` answered that it was not.
 
 The sync took 54 s and wrote the one day (`emitted` 1, no media request); a repeat wrote
 nothing. `recall` answered correctly who mentioned whom, what the poll asked and offered,
@@ -917,10 +921,10 @@ For media (section 7), what is left after 2026-11-29:
 For groups, on a real group (the first run on one had only the account's own messages):
 
 15. NOWEB: the paths read from WAHA's code and not yet seen live, which are
-    `contextInfo.isForwarded` and the `ephemeralMessage` wrapper with disappearing messages
-    on. Also another member's message in a group (its push name, whether its key states
-    `participantAlt`), and whether WAHA's contact list names group members. Seen on
-    2026-11-30: `contextInfo.mentionedJid` and `pollCreationMessageV3` (in a direct chat),
+    the `ephemeralMessage` wrapper with disappearing messages on. Also another member's
+    message in a group (its push name, whether its key states `participantAlt`), and whether
+    WAHA's contact list names group members. Seen on 2026-11-30: `contextInfo.mentionedJid`,
+    `contextInfo.isForwarded` and `pollCreationMessageV3` (in a direct chat),
     and that a group's messages name their sender by LID.
 16. GOWS: the same paths, and `Info.PushName`.
 17. A line that says whom a direct chat is with, in a wording a name shaped like a message
