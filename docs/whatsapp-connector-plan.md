@@ -22,7 +22,7 @@ into the PR title).
 | 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
 | 6. Docs, examples READMEs, frontend | Not started |
 | 7. Media: the content of attachments | Done on 2026-11-30, with section 7 as changed on 2026-11-29 (see "Changes to section 7"), and run on the paired account ("Live run of 2026-11-30"). Built with it: xAI as an LLM provider, the video loader's `describe_frame`, Drive's file helpers moved to `file_text.py` |
-| 8. Groups: what a group's day says | Done on 2026-11-30 against the in-memory WAHA, both engine shapes ("Groups (2026-11-30)"). Run on a real group the same day, with the account's own messages only ("Live run on a group"); a reply, a mention, a poll and a forward then ran live in a direct chat. A disappearing message and another member's message in a group are not yet seen live |
+| 8. Groups: what a group's day says | Done on 2026-11-30 against the in-memory WAHA, both engine shapes ("Groups (2026-11-30)"). Run on a real group the same day, with the account's own messages only ("Live run on a group"); a reply, a mention, a poll and a forward then ran live in a direct chat, and another member's text, forward and poll in the group. A disappearing message is not yet seen live |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -96,7 +96,7 @@ do. Groups were already synced (every chat is, each group day a document with th
 | Author | Full name | First and last name, handle on its own line | The account's own name, a contact's, **the message's push name**, `+phone`, the id |
 | Mentions | Decoded to the name | As sent | **Decoded to the name** |
 | Forwards | Text only | `Forwarded from: <author>` | **A `Forwarded` line** (WhatsApp names no author) |
-| Polls | Not read | Not read | **Question and options** (votes are encrypted per voter) |
+| Polls | Not read | Not read | **Question and options** (votes are not read) |
 | A member forging a line | Not guarded | Names on one line, text after a fixed separator | **Texts quoted on one line, names on one line** |
 | System messages | Left out | Left out | Left out (no body) |
 | Leaving the group | A private channel the user left is retired | The bot's removal tombstones the chat | Nothing: the owner's phone keeps the history too |
@@ -242,7 +242,33 @@ number, `pushName` set, no wrapper:
   code. Stored as `forwarded` and rendered with a `Forwarded` line. Asked whether the
   forwarded text was the forwarder's own statement, `recall` answered that it was not.
 
-The sync took 54 s and wrote the one day (`emitted` 1, no media request); a repeat wrote
+#### Another member in the group, live (2026-11-30)
+
+Last, the owner's personal phone wrote into the group itself: a text, a forward and a poll.
+
+- **Another member's message** has `from` the group, `participant` the member's LID, and
+  `_data.key` with `participant` (the LID), **`participantAlt` (the number)** and
+  `addressingMode: "lid"`: unlike an own message, it states its pair. `_data.pushName` is
+  the member's own name. The sender is stored under the number, with `push`.
+- The forward and the poll look exactly as in a direct chat (`contextInfo.isForwarded`,
+  `pollCreationMessageV3`).
+- **WAHA's contact list** names this member only under the LID, by push name (the field
+  `pushname`, with `name` empty), and has no entry under the member's number; its LID list
+  pairs the two. So a group member who is no saved contact is named through the LID alias
+  or the message's own push name, as built.
+- **A vote is in the store.** The poll's message carries
+  `_data.pollUpdates[].vote.selectedOptions`, each the SHA-256 of an option's name (checked:
+  the stored value is the hash of the option `2`), with the voter's key beside it. So on
+  NOWEB a vote WAHA received can be read, contrary to what this plan assumed ("votes are
+  encrypted per voter"). Votes are still not read; whether to read them is open.
+- Still no `ephemeralMessage` wrapper: the group has no disappearing timer.
+
+The sync took 79 s and wrote the group's day (`emitted` 1, no media request); a repeat
+wrote nothing. `recall`, asked by the group's name, answered who wrote in the group (both
+members), which message was forwarded and that it was not the forwarder's own statement,
+and what the poll asked and offered.
+
+For the earlier run in the direct chat: the sync took 54 s and wrote the one day (`emitted` 1, no media request); a repeat wrote
 nothing. `recall` answered correctly who mentioned whom, what the poll asked and offered,
 which message the reply answered, and who wrote the fourth message.
 
@@ -921,14 +947,16 @@ For media (section 7), what is left after 2026-11-29:
 For groups, on a real group (the first run on one had only the account's own messages):
 
 15. NOWEB: the paths read from WAHA's code and not yet seen live, which are
-    the `ephemeralMessage` wrapper with disappearing messages on. Also another member's
-    message in a group (its push name, whether its key states `participantAlt`), and whether
-    WAHA's contact list names group members. Seen on 2026-11-30: `contextInfo.mentionedJid`,
-    `contextInfo.isForwarded` and `pollCreationMessageV3` (in a direct chat),
+    the `ephemeralMessage` wrapper with disappearing messages on. Seen on 2026-11-30:
+    `contextInfo.mentionedJid` (in a direct chat), `contextInfo.isForwarded` and
+    `pollCreationMessageV3` (in a direct chat and in a group), another member's message in
+    a group (push name, `participantAlt`), how WAHA's contact list names such a member,
     and that a group's messages name their sender by LID.
 16. GOWS: the same paths, and `Info.PushName`.
 17. A line that says whom a direct chat is with, in a wording a name shaped like a message
     cannot abuse; and the language of a voice note's transcript.
+18. Whether to read poll votes: NOWEB keeps the ones it received as option hashes in
+    `_data.pollUpdates`.
 
 ## Order of work
 

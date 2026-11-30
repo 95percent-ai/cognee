@@ -12,10 +12,10 @@ one UTC day are one **normal document**, so they flow through chunking and LLM e
 extraction like any other text.
 
 > **Run against a live WAHA server only in part.** Direct chats, attachments and a group
-> with the account's own messages ran against WAHA 2026.10.1 on NOWEB with a paired account
-> (2026-11-29 and 30), and so did a reply, a mention, a poll and a forward in a direct chat.
-> Disappearing messages and other members' messages in a group, and everything on GOWS, were
-> written from WAHA's code and are tested against an in-memory WAHA.
+> of two members ran against WAHA 2026.10.1 on NOWEB with a paired account (2026-11-29 and
+> 30), with a reply, a mention, a poll and a forward among the messages. Disappearing
+> messages, and everything on GOWS, were written from WAHA's code and are tested against an
+> in-memory WAHA.
 > "Pending verification" below lists what a real server still has to confirm. Row ids,
 > columns, node set names and the rendered text are frozen only once that is done.
 
@@ -148,8 +148,8 @@ A group's day is a document like a direct chat's, with what groups add:
   when a name is known, and left as written when none is. A number someone typed is not a
   mention and stays.
 - **Forwards** carry a `Forwarded` line. WhatsApp does not say who wrote the original.
-- **Polls** are rendered by their question and options. Votes are not read: they are
-  encrypted per voter.
+- **Polls** are rendered by their question and options. Votes are not read. (NOWEB keeps the
+  votes it received, as hashes of the option names, in the poll's `_data.pollUpdates`.)
 - Joins, leaves, subject changes and other notices have no text and are left out, as are
   WhatsApp events and member lists.
 - Disappearing and view-once messages are read like any other, and stay in memory after
@@ -329,10 +329,10 @@ To settle against a live WAHA with a test account, on NOWEB and on GOWS, before 
 4. GOWS: where a message states the other form of its ids (NOWEB: `_data.key.*Alt`, seen
    live on 2026-11-29, with the chat read as `…@lid`).
 5. The group name fields per engine; the contact fields on GOWS.
-6. NOWEB: the `ephemeralMessage` wrapper of a disappearing message, and another member's
-   message in a group. Read from WAHA's code. Seen live on 2026-11-30, in a direct chat: a
-   mention (`contextInfo.mentionedJid`, the account named by its LID), a forward
-   (`contextInfo.isForwarded`) and a poll (`pollCreationMessageV3`). Seen in a group with only the account's own messages: the push name
+6. NOWEB: the `ephemeralMessage` wrapper of a disappearing message. Read from WAHA's code.
+   Seen live on 2026-11-30: a mention (`contextInfo.mentionedJid`, the account named by its
+   LID), a forward (`contextInfo.isForwarded`) and a poll (`pollCreationMessageV3`), and in
+   a group another member's message (sender by LID, the number in `_data.key.participantAlt`). Seen in a group with only the account's own messages: the push name
    (`_data.pushName`), the group's name and node sets, the account's own LID as the sender
    (stored as the account's number, since the message is `fromMe`), and attachments.
 7. GOWS: the same (`mentionedJID`), and the push name (`_data.Info.PushName`).
