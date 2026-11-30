@@ -170,6 +170,13 @@ Resolve = Callable[[Jid], Jid]
 # The facts of one message, as the ``messages`` column stores them. ``from`` is a keyword,
 # hence the functional form.
 ReplyRecord = TypedDict("ReplyRecord", {"id": str, "from": str, "text": str})
+
+
+class PollRecord(TypedDict):
+    question: str
+    options: list[str]
+
+
 _RecordBase = TypedDict("_RecordBase", {"id": str, "ts": int, "from": str, "me": bool, "text": str})
 
 
@@ -181,6 +188,10 @@ class MessageRecord(_RecordBase, total=False):
     push: str
     # The ids the text mentions, as WhatsApp wrote them (``@<user part>`` in the text).
     mentions: list[str]
+    # Sent on from another chat: WhatsApp does not say who wrote it first.
+    forwarded: bool
+    # A poll, which has no text of its own. Votes are not read.
+    poll: PollRecord
 
 
 # ---------------------------------------------------------------------------
@@ -461,8 +472,9 @@ def raw_content(message: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
 
 
 def _context(content: Mapping[str, Any]) -> dict[str, Any]:
-    """WhatsApp's context of a message (whom it mentions), which sits inside the one part
-    of the content that says something (``extendedTextMessage``, ``imageMessage``, ...)."""
+    """WhatsApp's context of a message (whom it mentions, whether it was forwarded), which
+    sits inside the one part of the content that says something (``extendedTextMessage``,
+    ``imageMessage``, ...)."""
     for part in content.values():
         if isinstance(part, dict) and isinstance(part.get("contextInfo"), dict):
             return part["contextInfo"]
@@ -478,6 +490,24 @@ def mentioned(context: Mapping[str, Any], text: str) -> list[str]:
     written = set(_MENTION.findall(text))
     jids = (normalize_jid(jid) for jid in listed)
     return list(dict.fromkeys(jid for jid in jids if jid.partition("@")[0] in written))
+
+
+def poll_record(content: Mapping[str, Any]) -> PollRecord | None:
+    """The question and the options of a poll; ``None`` for anything else. WhatsApp names
+    the part ``pollCreationMessage``, with a version suffix on newer ones."""
+    for kind, part in content.items():
+        if not kind.startswith("pollCreationMessage") or not isinstance(part, dict):
+            continue
+        question = part.get("name")
+        listed = part.get("options")
+        options = [
+            option["optionName"].strip()
+            for option in (listed if isinstance(listed, list) else [])
+            if isinstance(option, dict) and isinstance(option.get("optionName"), str)
+        ]
+        if isinstance(question, str) and question.strip():
+            return {"question": question.strip(), "options": [o for o in options if o]}
+    return None
 
 
 def with_mentions(text: str, mentions: Iterable[str], known_name: Callable[[str], str]) -> str:
@@ -517,7 +547,9 @@ def to_record(
     if _COMMAND.match(text) or (from_me and text.split("\n", 1)[0] == ASSISTANT_MARKER):
         return None
     files = _attachment(message)
-    if not text and not files:
+    content, push = raw_content(message)
+    poll = poll_record(content)
+    if not text and not files and not poll:
         return None
     if from_me:
         sender = account_id
@@ -526,13 +558,17 @@ def to_record(
     else:
         sender = chat
     record: MessageRecord = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
-    content, push = raw_content(message)
     # The account's own name comes from its session.
     if push and not from_me:
         record["push"] = push
-    mentions = mentioned(_context(content), text)
+    context = _context(content)
+    mentions = mentioned(context, text)
     if mentions:
         record["mentions"] = mentions
+    if context.get("isForwarded") is True:
+        record["forwarded"] = True
+    if poll:
+        record["poll"] = poll
     if files:
         record["files"] = files
     media = media_record(message)
@@ -623,10 +659,18 @@ def render_row(
     ``""``; ``records`` is not empty."""
 
     def said(record: MessageRecord) -> str:
+        poll = record.get("poll")
+        if poll:
+            return f"Poll: {poll['question']}"
         return with_mentions(record["text"], record.get("mentions", ()), known_name)
 
     def block(record: MessageRecord) -> str:
         lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {said(record)}".rstrip()]
+        poll = record.get("poll")
+        if poll and poll["options"]:
+            lines.append(f"Options: {'; '.join(poll['options'])}")
+        if record.get("forwarded"):
+            lines.append("Forwarded")
         reply = record.get("reply")
         if reply:
             quoted = f': "{reply["text"]}"' if reply.get("text") else ""

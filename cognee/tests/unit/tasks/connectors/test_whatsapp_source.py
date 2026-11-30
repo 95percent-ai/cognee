@@ -31,6 +31,7 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     message_key,
     normalize_jid,
     parse_messages,
+    poll_record,
     push_names,
     raw_content,
     render_row,
@@ -702,6 +703,126 @@ def test_a_day_with_push_names_and_mentions_is_stable():
     _, state, staging = synced(fake)
     rows, stats = run(fake, state, staging)
     assert rows == [] and stats["skipped"] == 1
+
+
+# --- forwards and polls ---
+
+
+def test_a_poll_is_read_from_any_version_of_its_part():
+    options = [{"optionName": " 12 March "}, {"optionName": "19 March"}, {"optionName": ""}, 7]
+    for kind in ("pollCreationMessage", "pollCreationMessageV2", "pollCreationMessageV3"):
+        content = {kind: {"name": " Which date? ", "options": options}, "messageContextInfo": {}}
+        assert poll_record(content) == {
+            "question": "Which date?",
+            "options": ["12 March", "19 March"],
+        }
+    assert poll_record({"pollCreationMessage": {"name": "Open?", "options": None}}) == {
+        "question": "Open?",
+        "options": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {},
+        {"conversation": "Which date?"},
+        {"pollCreationMessage": {"name": "  ", "options": [{"optionName": "a"}]}},
+        {"pollCreationMessage": "Which date?"},
+        # A vote names the poll it answers and carries no question.
+        {"pollUpdateMessage": {"pollCreationMessageKey": {"id": "P1"}, "vote": {}}},
+        # A snapshot of the results repeats the question; the poll itself is its own message.
+        {"pollResultSnapshotMessage": {"name": "Which date?", "pollVotes": []}},
+    ],
+)
+def test_what_is_not_a_poll_is_none(content):
+    assert poll_record(content) is None
+
+
+def test_to_record_keeps_a_forward_and_a_poll():
+    kwargs = {"chat": TEAM, "account_id": ACCOUNT, "canonical": lambda jid: jid}
+    forwarded = {"extendedTextMessage": {"text": "news", "contextInfo": {"isForwarded": True}}}
+    record = to_record(
+        {"body": "news", "participant": BEN, **_noweb(forwarded)}, at(0), "G1", **kwargs
+    )
+    assert record["forwarded"] is True
+    # Only WhatsApp's own flag counts, and a message that is no forward says nothing.
+    for context in ({"isForwarded": False}, {"isForwarded": "true"}, {"forwardingScore": 3}, {}):
+        plain = {"extendedTextMessage": {"text": "news", "contextInfo": context}}
+        message = {"body": "news", "participant": BEN, **_noweb(plain)}
+        assert "forwarded" not in to_record(message, at(0), "G1", **kwargs)
+    poll = {"pollCreationMessageV3": {"name": "Which date?", "options": [{"optionName": "Mon"}]}}
+    asked = {"body": None, "participant": BEN, **_gows({"ephemeralMessage": {"message": poll}})}
+    assert to_record(asked, at(0), "G2", **kwargs) == {
+        "id": "G2",
+        "ts": at(0),
+        "from": BEN,
+        "me": False,
+        "text": "",
+        "poll": {"question": "Which date?", "options": ["Mon"]},
+    }
+
+
+def test_a_message_that_only_tells_of_a_group_change_or_a_vote_is_still_no_record():
+    kwargs = {"chat": TEAM, "account_id": ACCOUNT, "canonical": lambda jid: jid}
+    joined = {"body": None, "participant": BEN, "_data": {"key": {}, "messageStubType": 27}}
+    vote = {"pollUpdateMessage": {"pollCreationMessageKey": {"id": "P1"}}}
+    assert to_record(joined, at(0), "G1", **kwargs) is None
+    assert (
+        to_record({"body": None, "participant": BEN, **_noweb(vote)}, at(0), "G2", **kwargs) is None
+    )
+
+
+@pytest.mark.parametrize("engine", ["NOWEB", "GOWS"])
+def test_a_forward_is_marked_and_a_poll_is_rendered(engine):
+    fake = FakeWaha(engine=engine)
+    fake.add_group(TEAM, "Launch team")
+    fake.send(
+        TEAM,
+        "G1",
+        at(0, 1),
+        "",
+        sender=BEN,
+        push="ben",
+        poll=("Which date for the offsite?", ["12 March", "19 March"]),
+        wrapper="ephemeralMessage",
+    )
+    asked = fake.send(
+        TEAM, "G2", at(0, 2), "Main Street closes on Monday.", sender=ANA, forwarded=True
+    )
+    fake.send(
+        TEAM,
+        "G3",
+        at(0, 3),
+        "Thanks",
+        sender=BEN,
+        push="ben",
+        forwarded=True,
+        replyTo={"id": "G2", "participant": ANA, "body": fake.messages[asked]["body"]},
+    )
+    rows, _ = run(fake, {}, FakeStaging())
+    assert rows[0]["title"] == "Poll: Which date for the offsite? — ben, 2026-11-05"
+    assert rows[0]["content"] == (
+        "[2026-11-05 10:01 UTC] ben: Poll: Which date for the offsite?\n"
+        "Options: 12 March; 19 March\n\n"
+        "[2026-11-05 10:02 UTC] +12025550101: Main Street closes on Monday.\n"
+        "Forwarded\n\n"
+        "[2026-11-05 10:03 UTC] ben: Thanks\n"
+        "Forwarded\n"
+        'In reply to +12025550101: "Main Street closes on Monday."'
+    )
+    stored = json.loads(rows[0]["messages"])
+    assert stored[0]["poll"] == {
+        "question": "Which date for the offsite?",
+        "options": ["12 March", "19 March"],
+    }
+    assert stored[1]["forwarded"] is True and "forwarded" not in stored[0]
+
+
+def test_a_poll_without_options_has_no_options_line():
+    records = [{**_record("G1", 1, ""), "poll": {"question": "Open?", "options": []}}]
+    row = render_row(TEAM, "2026-11-05", records, name_of={ANA: "Ana"}.__getitem__, chat_name="")
+    assert row["content"] == "[2026-11-05 10:01 UTC] Ana: Poll: Open?"
 
 
 # --- the pass and the merge ---

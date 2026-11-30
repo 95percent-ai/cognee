@@ -65,6 +65,8 @@ class FakeWaha:
         sender_alt: str | None = None,
         push: str | None = None,
         mentions: list[str] | None = None,
+        forwarded: bool = False,
+        poll: tuple[str, list[str]] | None = None,
         wrapper: str | None = None,
         **extra: Any,
     ) -> str:
@@ -73,9 +75,10 @@ class FakeWaha:
         ``chat_alt`` / ``sender_alt`` are the other form of the chat's / sender's id, which
         NOWEB keeps in WhatsApp's message key (``remoteJidAlt``, ``participantAlt``), in
         the wire form ``<number>@s.whatsapp.net``. ``push`` is the sender's push name and
-        ``mentions`` the ids the text mentions (as ``@<user part>``); ``wrapper`` puts the
-        content inside ``ephemeralMessage`` or the like. All of these live in the engine's
-        own message, ``_data``, in the engine's shape.
+        ``mentions`` the ids the text mentions (as ``@<user part>``); ``forwarded`` marks a
+        forward; ``poll`` is a question and its options, which WAHA gives no body;
+        ``wrapper`` puts the content inside ``ephemeralMessage`` or the like. All of these
+        live in the engine's own message, ``_data``, in the engine's shape.
         """
         full_id = f"{str(from_me).lower()}_{chat}_{key}" + (f"_{sender}" if sender else "")
         message = {
@@ -83,7 +86,7 @@ class FakeWaha:
             "timestamp": ts,
             "from": chat,
             "fromMe": from_me,
-            "body": text,
+            "body": None if poll else text,
             "hasMedia": False,
             **extra,
         }
@@ -98,13 +101,13 @@ class FakeWaha:
                 wire["participantAlt"] = sender_alt.replace("@c.us", "@s.whatsapp.net")
             data["key"] = wire
         gows = self.engine == "GOWS"
-        content = self._content(text, mentions=mentions)
+        content = self._content(text, mentions=mentions, forwarded=forwarded, poll=poll)
         if content and wrapper:
             content = {wrapper: {"message": content}}
         if content:
             data["Message" if gows else "message"] = content
-        if push and gows:
-            data["Info"] = {"PushName": push}
+        if gows and (push or content):
+            data["Info"] = {"PushName": push or ""}  # whatsmeow's message always has Info
         elif push:
             data["pushName"] = push
         if data:
@@ -114,13 +117,34 @@ class FakeWaha:
             self.hidden.add(full_id)
         return full_id
 
-    def _content(self, text: str, *, mentions: list[str] | None) -> dict[str, Any]:
+    def _content(
+        self,
+        text: str,
+        *,
+        mentions: list[str] | None,
+        forwarded: bool,
+        poll: tuple[str, list[str]] | None,
+    ) -> dict[str, Any]:
         """WhatsApp's content object, when the message has something WAHA's own fields do
         not carry; ``{}`` otherwise (the tests then read no ``_data`` for it)."""
-        if not mentions:
+        if poll:
+            question, options = poll
+            return {
+                "pollCreationMessageV3": {
+                    "name": question,
+                    "options": [{"optionName": option} for option in options],
+                    "selectableOptionsCount": 1,
+                },
+                "messageContextInfo": {"messageSecret": "c2VjcmV0"},
+            }
+        if not mentions and not forwarded:
             return {}
-        listed = [jid.replace("@c.us", "@s.whatsapp.net") for jid in mentions]
-        context = {"mentionedJID" if self.engine == "GOWS" else "mentionedJid": listed}
+        context: dict[str, Any] = {}
+        if mentions:
+            listed = [jid.replace("@c.us", "@s.whatsapp.net") for jid in mentions]
+            context["mentionedJID" if self.engine == "GOWS" else "mentionedJid"] = listed
+        if forwarded:
+            context.update(isForwarded=True, forwardingScore=1)
         return {
             "extendedTextMessage": {"text": text, "contextInfo": context},
             "messageContextInfo": {"messageSecret": "c2VjcmV0"},
