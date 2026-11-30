@@ -9,6 +9,7 @@ import drive_pdfs
 import pytest
 from pypdf import PdfWriter
 
+from cognee.tasks.ingestion.connectors import file_text
 from cognee.tasks.ingestion.connectors import google_drive as gd_source
 from cognee.tasks.ingestion.connectors.google_drive import (
     GOOGLE_DOC_MIME_TYPE,
@@ -404,7 +405,7 @@ def test_a_pypdf_value_error_is_unreadable(monkeypatch):
     def refuses(_stream):
         raise ValueError("bad xref")
 
-    monkeypatch.setattr(gd_source, "_extract_pdf_text", refuses)
+    monkeypatch.setattr(file_text, "extract_pdf_text", refuses)
     service = _FakeService(_FakeFiles(media_result=b"x"))
     with pytest.raises(UnreadableFileError, match="bad xref"):
         extract_file_content(service, "p", PDF_MIME_TYPE, "a.pdf")
@@ -435,7 +436,7 @@ def test_a_missing_cryptography_package_is_the_environment_not_the_file(monkeypa
     def needs_cryptography(_stream):
         raise DependencyError("cryptography>=3.1 is required for AES algorithm")
 
-    monkeypatch.setattr(gd_source, "_extract_pdf_text", needs_cryptography)
+    monkeypatch.setattr(file_text, "extract_pdf_text", needs_cryptography)
     service = _FakeService(_FakeFiles(media_result=b"x"))
     assert extract_file_content(service, "p", PDF_MIME_TYPE, "aes.pdf") is None
 
@@ -461,7 +462,7 @@ def test_resource_exhaustion_in_a_parser_is_not_the_files_fault(monkeypatch, err
     def exhausted(_stream):
         raise error
 
-    monkeypatch.setattr(gd_source, "_extract_pdf_text", exhausted)
+    monkeypatch.setattr(file_text, "extract_pdf_text", exhausted)
     service = _FakeService(_FakeFiles(media_result=b"x"))
     assert extract_file_content(service, "p", PDF_MIME_TYPE, "a.pdf") is None
 

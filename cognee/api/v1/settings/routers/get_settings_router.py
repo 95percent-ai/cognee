@@ -23,7 +23,7 @@ class SettingsDTO(OutDTO):
 
 
 class LLMConfigInputDTO(InDTO):
-    provider: Literal["openai", "ollama", "anthropic", "gemini", "mistral"]
+    provider: Literal["openai", "ollama", "anthropic", "gemini", "mistral", "xai"]
     model: str
     api_key: str
 

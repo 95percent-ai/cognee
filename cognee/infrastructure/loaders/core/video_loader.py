@@ -1,14 +1,17 @@
 import asyncio
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
 from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.infrastructure.loaders.exceptions import UnreadableFileContentError
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
 from cognee.infrastructure.loaders.utils.require_llm import require_llm_for_media
@@ -20,10 +23,52 @@ logger = get_logger(__name__)
 # directly, so no local audio extraction is required when ffmpeg is absent.
 DIRECT_TRANSCRIBE_EXTENSIONS = {"mp4", "webm"}
 
+# The labels of the two parts the ``describe_frame`` option writes. Part of the text a
+# document is made from, so changing one re-extracts every video ingested with it.
+FRAME_LABEL = "Middle frame"
+TRANSCRIPT_LABEL = "Audio transcript:"
+
 
 def _resolve_ffmpeg() -> str | None:
     """Return the path to a system ffmpeg executable, or None if not on PATH."""
     return shutil.which("ffmpeg")
+
+
+def _resolve_ffprobe() -> str | None:
+    """Return the path to a system ffprobe executable, or None if not on PATH."""
+    return shutil.which("ffprobe")
+
+
+@dataclass(frozen=True)
+class VideoProbe:
+    """What ffprobe says about a file: its length and which streams it has."""
+
+    duration: float
+    has_video: bool
+    has_audio: bool
+
+
+def parse_probe(output: str, file_path: str) -> VideoProbe:
+    """Read ``ffprobe -show_entries format=duration:stream=codec_type -of json`` output.
+
+    A file with no stream or no duration is not a video this loader can read.
+    """
+    try:
+        data = json.loads(output or "{}")
+        kinds = {stream.get("codec_type") for stream in data.get("streams") or []}
+        duration = float((data.get("format") or {}).get("duration"))
+    except (ValueError, TypeError, AttributeError):
+        raise UnreadableFileContentError(
+            f"ffprobe could not read the length and streams of '{file_path}'"
+        ) from None
+    if not kinds or duration <= 0:
+        raise UnreadableFileContentError(f"'{file_path}' has no readable stream")
+    return VideoProbe(duration=duration, has_video="video" in kinds, has_audio="audio" in kinds)
+
+
+async def _run_tool(command: list[str]) -> subprocess.CompletedProcess:
+    """Run ffmpeg or ffprobe off the event loop."""
+    return await asyncio.to_thread(subprocess.run, command, capture_output=True, check=False)
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -73,6 +118,12 @@ class VideoLoader(LoaderInterface):
     is absent the loader still handles ``mp4`` and ``webm`` by sending the
     container straight to the transcription endpoint; other containers raise
     an actionable error explaining how to enable them.
+
+    The ``describe_frame`` option (``preferred_loaders={"video_loader":
+    {"describe_frame": True}}``, off by default) also describes the frame in the
+    middle of the video with the vision model, and reads only the streams the file
+    has, so a clip with no sound (a WhatsApp GIF) gives its frame alone. It needs
+    ffmpeg and ffprobe.
     """
 
     loader_name = "video_loader"
@@ -123,7 +174,8 @@ class VideoLoader(LoaderInterface):
         Args:
             file_path: Path to the file to load
             **kwargs: Additional configuration (``persist`` controls whether the
-                transcript is stored to disk or returned directly)
+                transcript is stored to disk or returned directly;
+                ``describe_frame`` adds a description of the middle frame)
 
         Returns:
             Path to the stored transcript text file, or the raw transcript text
@@ -132,7 +184,10 @@ class VideoLoader(LoaderInterface):
         Raises:
             FileNotFoundError: If the file doesn't exist
             RuntimeError: If the container needs ffmpeg to extract audio and
-                ffmpeg is not available
+                ffmpeg is not available, or ``describe_frame`` is asked for
+                without ffmpeg and ffprobe
+            UnreadableFileContentError: With ``describe_frame``, when ffprobe
+                finds no stream in the file
         """
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
@@ -143,12 +198,18 @@ class VideoLoader(LoaderInterface):
 
         with open(file_path, "rb") as f:
             file_metadata = await get_file_metadata(f)
-        # Name ingested file of current loader based on original file content hash
-        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+        describe_frame = bool(kwargs.get("describe_frame", False))
+        # Name ingested file of current loader based on original file content hash; the
+        # two kinds of text one file can give are stored apart.
+        suffix = "_frame" if describe_frame else ""
+        storage_file_name = "text_" + file_metadata["content_hash"] + suffix + ".txt"
         extension = (file_metadata.get("extension") or "").lower()
 
-        async with self._audio_source(file_path, extension) as audio_path:
-            transcript = await self._transcribe(audio_path)
+        if describe_frame:
+            transcript = await self._frame_and_transcript(file_path)
+        else:
+            async with self._audio_source(file_path, extension) as audio_path:
+                transcript = await self._transcribe(audio_path)
 
         if not kwargs.get("persist", True):
             return transcript
@@ -186,6 +247,94 @@ class VideoLoader(LoaderInterface):
         finally:
             if os.path.exists(temp_audio):
                 os.remove(temp_audio)
+
+    async def _frame_and_transcript(self, file_path: str) -> str:
+        """The middle frame described and the audio track transcribed, each when the file
+        has that stream and it gives text; the two parts separated by a blank line."""
+        ffmpeg, ffprobe = _resolve_ffmpeg(), _resolve_ffprobe()
+        if ffmpeg is None or ffprobe is None:
+            raise RuntimeError(
+                "Describing a video's frame needs ffmpeg and ffprobe, which read the video's "
+                "streams and extract the frame. Install ffmpeg (it ships ffprobe) and make "
+                "sure both are on your PATH."
+            )
+        probe = await self._probe(ffprobe, file_path)
+        parts = []
+        if probe.has_video:
+            middle = probe.duration / 2
+            description = await self._describe_frame(ffmpeg, file_path, middle)
+            if description:
+                parts.append(f"{FRAME_LABEL} ({_format_timestamp(middle)}): {description}")
+        if probe.has_audio:
+            temp_audio = await self._extract_audio(ffmpeg, file_path)
+            try:
+                transcript = await self._transcribe(temp_audio)
+            finally:
+                if os.path.exists(temp_audio):
+                    os.remove(temp_audio)
+            if transcript:
+                parts.append(f"{TRANSCRIPT_LABEL}\n{transcript}")
+        return "\n\n".join(parts)
+
+    async def _probe(self, ffprobe: str, file_path: str) -> VideoProbe:
+        """The file's length and streams."""
+        command = [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type",
+            "-of",
+            "json",
+            file_path,
+        ]
+        result = await _run_tool(command)
+        if result.returncode != 0:
+            raise UnreadableFileContentError(f"ffprobe could not read '{file_path}'")
+        return parse_probe(result.stdout.decode("utf-8", errors="replace"), file_path)
+
+    async def _describe_frame(self, ffmpeg: str, file_path: str, seconds: float) -> str:
+        """Describe the frame at ``seconds`` with the image loader (its prompt, limits and
+        options apply); the frame is a temporary JPEG removed afterwards."""
+        from cognee.infrastructure.loaders.core.image_loader import ImageLoader
+
+        frame = await self._extract_frame(ffmpeg, file_path, seconds)
+        try:
+            description = await ImageLoader().load(frame, persist=False)
+        finally:
+            if os.path.exists(frame):
+                os.remove(frame)
+        return str(description).strip()
+
+    async def _extract_frame(self, ffmpeg: str, file_path: str, seconds: float) -> str:
+        """Write the frame at ``seconds`` to a temporary JPEG."""
+        fd, out_path = tempfile.mkstemp(suffix=".jpg")
+        os.close(fd)
+        command = [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            f"{seconds:.3f}",
+            "-i",
+            file_path,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            out_path,
+        ]
+        try:
+            result = await _run_tool(command)
+            if result.returncode != 0 or os.path.getsize(out_path) == 0:
+                stderr = result.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg failed to extract a frame from '{file_path}': {stderr}")
+        except BaseException:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            raise
+        return out_path
 
     async def _extract_audio(self, ffmpeg: str, file_path: str) -> str:
         """Extract a mono 16 kHz WAV audio track from the video with ffmpeg."""

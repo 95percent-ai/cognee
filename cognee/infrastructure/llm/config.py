@@ -28,8 +28,14 @@ KNOWN_LLM_PROVIDERS = frozenset(
         "bedrock",
         "llama_cpp",
         "mcp-sampling",
+        "xai",
     }
 )
+
+# The transcription model of a provider whose speech model is not OpenAI's ``whisper-1``.
+# litellm routes ``whisper-1`` to OpenAI whatever the key, so without this an xAI-only
+# configuration would send its xAI key to OpenAI on the first audio file.
+PROVIDER_TRANSCRIPTION_MODELS = {"xai": "xai/grok-voice-transcribe-2.0"}
 
 # Local inference servers process requests (near-)serially, unlike cloud
 # providers. One definition of the distinction, for everything that needs it:
@@ -302,6 +308,20 @@ class LLMConfig(BaseSettings):
             self.llm_args = {**folded, **(self.llm_args or {})}
 
         return self
+
+    def resolved_transcription_model(self) -> str:
+        """
+        The speech model to call: ``TRANSCRIPTION_MODEL`` when it was set (env var,
+        kwarg or a later assignment), else the provider's own speech model from
+        ``PROVIDER_TRANSCRIPTION_MODELS``, else ``whisper-1``.
+
+        Resolved when an adapter is built, not when the config is: the provider can
+        change afterwards (``cognee.config.set_llm_provider``, the settings API).
+        """
+        if "transcription_model" in self.model_fields_set:
+            return self.transcription_model
+        provider = (self.llm_provider or "").lower()
+        return PROVIDER_TRANSCRIPTION_MODELS.get(provider, self.transcription_model)
 
     @model_validator(mode="after")
     def default_local_rate_limit_budget(self) -> "LLMConfig":

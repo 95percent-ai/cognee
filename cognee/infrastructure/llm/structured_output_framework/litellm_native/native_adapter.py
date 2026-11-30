@@ -590,7 +590,10 @@ class NativeLiteLLMAdapter:
 
         ``kwargs`` are passed straight to litellm, so callers can request
         ``response_format="verbose_json"`` and ``timestamp_granularities`` and read
-        the segments back from ``TranscriptionReturnType.payload``.
+        the segments back from ``TranscriptionReturnType.payload``. A parameter the
+        provider does not take is dropped (``drop_params``), as for images: xAI's
+        speech model has no segments, and without this litellm refuses the request
+        locally and the refusal is retried before the caller can ask again.
         """
         async with open_data_file(input, mode="rb") as audio_file:
             transcription = await litellm.atranscription(
@@ -600,6 +603,7 @@ class NativeLiteLLMAdapter:
                 api_base=self.endpoint,
                 api_version=self.api_version,
                 max_retries=self.MAX_RETRIES,
+                drop_params=True,
                 **self._primary_auth_kwargs(),
                 **kwargs,
             )

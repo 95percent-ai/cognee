@@ -207,6 +207,7 @@ def test_get_native_client_passes_transcription_model():
         image_transcribe_model="",
     )
 
+    config.resolved_transcription_model = lambda: config.transcription_model
     with patch.object(native_factory, "get_llm_context_config", return_value=config):
         client = native_factory.get_native_client()
 
@@ -233,6 +234,7 @@ def test_get_native_client_passes_image_transcribe_model():
         image_transcribe_model="gpt-4o",
     )
 
+    config.resolved_transcription_model = lambda: config.transcription_model
     with patch.object(native_factory, "get_llm_context_config", return_value=config):
         client = native_factory.get_native_client()
 
@@ -259,6 +261,7 @@ def test_get_native_client_leaves_image_model_on_the_chat_model_when_unset():
         image_transcribe_model="",
     )
 
+    config.resolved_transcription_model = lambda: config.transcription_model
     with patch.object(native_factory, "get_llm_context_config", return_value=config):
         client = native_factory.get_native_client()
 

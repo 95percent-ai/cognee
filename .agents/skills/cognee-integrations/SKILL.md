@@ -1,6 +1,6 @@
 ---
 name: cognee-integrations
-description: Use when the user wants to connect cognee to external services — switching LLM or embedding providers (OpenAI, Azure, Gemini, Anthropic, Ollama, OpenRouter), changing databases (Postgres, PGVector, Neo4j, Neptune, Turso), S3 storage, or the MCP server for IDE integration.
+description: Use when the user wants to connect cognee to external services — switching LLM or embedding providers (OpenAI, Azure, Gemini, Anthropic, xAI, Ollama, OpenRouter), changing databases (Postgres, PGVector, Neo4j, Neptune, Turso), S3 storage, or the MCP server for IDE integration.
 ---
 
 # Set up cognee integrations
@@ -19,6 +19,7 @@ Default is OpenAI (`LLM_API_KEY` is all you need). To switch, set
 - **Azure OpenAI**: `LLM_PROVIDER=azure`, `LLM_MODEL=azure/gpt-4o-mini`, endpoint + api version required.
 - **Gemini** (no extra needed): `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini/gemini-2.0-flash-exp`.
 - **Anthropic** (`cognee[anthropic]`): `LLM_PROVIDER=anthropic`, model e.g. `claude-sonnet-5-5`.
+- **xAI Grok** (no extra needed): `LLM_PROVIDER=xai`, model e.g. `grok-4.7`. Audio goes to xAI's speech model by default; xAI has no embeddings, so set the embedding block for another provider.
 - **Ollama, local** (`cognee[ollama]`): `LLM_PROVIDER=ollama`, `LLM_ENDPOINT=http://localhost:11434/v1`, and set the embedding block + `HUGGINGFACE_TOKENIZER` too.
 - **Custom / OpenRouter / vLLM**: `LLM_PROVIDER=custom` with the provider's OpenAI-compatible endpoint.
 - **AWS Bedrock** (`cognee[aws]`): `LLM_PROVIDER=bedrock` + AWS credentials/region.
@@ -33,15 +34,16 @@ either keep a valid OpenAI key or configure both.
 - **Relational** (`DB_PROVIDER`): sqlite (default) or postgres
   (`cognee[postgres]`; host/port/user/password/name via `DB_*` vars).
 - **Vector** (`VECTOR_DB_PROVIDER`): lancedb (default), pgvector
-  (`cognee[postgres]`, needs `VECTOR_DB_URL`), neptune_analytics
-  (`cognee[neptune]`), turso (`cognee[turso]`). Anything else (ChromaDB,
-  Qdrant, Weaviate, Milvus, …) lives in community adapters — install from
+  (`cognee[postgres]`, needs `VECTOR_DB_URL`), turso (`cognee[turso]`).
+  Anything else (ChromaDB, Qdrant, Weaviate, Milvus, Neptune Analytics, …)
+  lives in community adapters — install from
   https://github.com/topoteretes/cognee-community and register with
   `use_vector_adapter` before use; setting `VECTOR_DB_PROVIDER` alone raises
   "Unsupported vector database provider".
 - **Graph** (`GRAPH_DATABASE_PROVIDER`): ladybug (default), neo4j
-  (`cognee[neo4j]`, bolt URL + credentials), neptune (`cognee[neptune]`),
-  ladybug-remote, postgres (no raw Cypher / natural-language search).
+  (`cognee[neo4j]`, bolt URL + credentials), ladybug-remote, postgres (no raw
+  Cypher / natural-language search). Amazon Neptune is a community adapter
+  (`cognee-community-hybrid-adapter-neptune`).
 
 The repo `docker-compose.yml` ships ready-to-use `postgres` (pgvector) and
 `neo4j` profiles with matching default credentials. From a container, reach

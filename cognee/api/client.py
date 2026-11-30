@@ -27,6 +27,7 @@ import cognee.modules.integrations.google_calendar
 import cognee.modules.integrations.google_drive
 import cognee.modules.integrations.linear
 import cognee.modules.integrations.notion
+import cognee.modules.integrations.whatsapp
 from cognee.api.exception_telemetry import send_api_exception_telemetry
 from cognee.api.startup_checks import report_default_user_login_posture
 from cognee.api.v1.activity.routers import get_activity_router
@@ -70,6 +71,7 @@ from cognee.api.v1.users.routers import (
 )
 from cognee.api.v1.validate.routers import get_validate_router
 from cognee.api.v1.visualize.routers import get_schema_router
+from cognee.api.v1.whatsapp.routers import get_whatsapp_router
 from cognee.exceptions import CogneeApiError, remediation_for
 from cognee.modules.users.authentication.redact_websocket_query_secrets import (
     install_websocket_query_param_redaction,
@@ -144,6 +146,15 @@ async def lifespan(app: FastAPI):
 
     # Warns at startup, not on the first login, when a token secret was generated.
     resolve_auth_secrets()
+    # Fail the boot, not every later login: a refresh token lifetime that is not
+    # a positive number of seconds raises here, naming the setting.
+    from cognee.modules.users.authentication.refresh_token import (
+        get_refresh_token_lifetime,
+        get_refresh_token_max_lifetime,
+    )
+
+    get_refresh_token_lifetime()
+    get_refresh_token_max_lifetime()
     # Fail the boot, not every later request: a bad IMPROVE_* value (an
     # IMPROVE_STAGES_DISABLED typo, an out-of-range alpha) raises here with the
     # full message instead of surfacing as a generic 409 per improve call.
@@ -509,6 +520,7 @@ app.include_router(get_forget_router(), prefix="/api/v1/forget", tags=["forget"]
 
 app.include_router(get_slack_router(), prefix="/api/v1/slack", tags=["slack"])
 app.include_router(get_slack_channels_router(), prefix="/api/v1/slack", tags=["slack"])
+app.include_router(get_whatsapp_router(), prefix="/api/v1/whatsapp", tags=["whatsapp"])
 app.include_router(get_integrations_router(), prefix="/api/v1/integrations", tags=["integrations"])
 
 

@@ -311,7 +311,8 @@ async def add(
           follows runs on local models (GLiNER extraction, fastembed embeddings).
 
         Optional:
-        - LLM_PROVIDER: "openai" (default), "anthropic", "gemini", "ollama", "mistral", "bedrock"
+        - LLM_PROVIDER: "openai" (default), "anthropic", "gemini", "ollama", "mistral", "bedrock",
+          "xai"
         - LLM_MODEL: Model name (default: "openai/gpt-6-luna")
         - DEFAULT_USER_EMAIL: Custom default user email
         - DEFAULT_USER_PASSWORD: Custom default user password

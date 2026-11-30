@@ -88,6 +88,7 @@ class LLMProvider(Enum):
     - GEMINI: Represents the Gemini provider.
     - MISTRAL: Represents the Mistral AI provider.
     - BEDROCK: Represents the AWS Bedrock provider.
+    - XAI: Represents xAI (Grok).
     """
 
     OPENAI = "openai"
@@ -101,6 +102,7 @@ class LLMProvider(Enum):
     LLAMA_CPP = "llama_cpp"
     # Delegates completions to the host harness via MCP sampling (no API key).
     MCP_SAMPLING = "mcp-sampling"
+    XAI = "xai"
 
 
 _API_KEY_REQUIRED_PROVIDERS = {
@@ -110,6 +112,7 @@ _API_KEY_REQUIRED_PROVIDERS = {
     LLMProvider.GEMINI,
     LLMProvider.MISTRAL,
     LLMProvider.ANTHROPIC,
+    LLMProvider.XAI,
 }
 
 
@@ -179,7 +182,7 @@ def _build_llm_client_cache_key(llm_config, max_completion_tokens: int) -> _LLMC
         instructor_mode=llm_config.llm_instructor_mode.lower(),
         streaming=llm_config.llm_streaming,
         max_completion_tokens=max_completion_tokens,
-        transcription_model=llm_config.transcription_model,
+        transcription_model=llm_config.resolved_transcription_model(),
         image_transcribe_model=llm_config.image_transcribe_model,
         fallback_api_key_cache_key=_secret_cache_key(llm_config.fallback_api_key),
         fallback_endpoint=llm_config.fallback_endpoint,
@@ -395,6 +398,26 @@ def _get_llm_client_cached(cache_key: _LLMClientCacheKey) -> LLMInterface:
         return MCPSamplingAdapter(
             model=cache_key.model,
             max_completion_tokens=max_completion_tokens,
+        )
+
+    elif provider == LLMProvider.XAI:
+        from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.xai.adapter import (
+            XAIAdapter,
+        )
+
+        return XAIAdapter(
+            api_key=llm_api_key,
+            model=cache_key.model,
+            max_completion_tokens=max_completion_tokens,
+            name="xAI",
+            endpoint=cache_key.endpoint,
+            instructor_mode=cache_key.instructor_mode,
+            transcription_model=cache_key.transcription_model,
+            image_transcribe_model=cache_key.image_transcribe_model or None,
+            fallback_api_key=llm_config.fallback_api_key,
+            fallback_endpoint=cache_key.fallback_endpoint,
+            fallback_model=cache_key.fallback_model,
+            llm_args=llm_args,
         )
     else:
         raise UnsupportedLLMProviderError(provider)

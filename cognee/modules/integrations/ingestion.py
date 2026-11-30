@@ -212,6 +212,13 @@ _PROVIDERS: dict[str, _Provider] = {
         service_builder=_telegram_service,
         classify_error=_telegram_error,
     ),
+    # One source per WhatsApp account, read from the operator's WAHA server. No service
+    # builder: a WAHA client needs the server's URL as well as its key, so the host builds it.
+    "whatsapp": _Provider(
+        prefix="whatsapp",
+        source_module="cognee.tasks.ingestion.connectors.whatsapp",
+        source_name="whatsapp_source",
+    ),
 }
 
 

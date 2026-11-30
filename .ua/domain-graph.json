@@ -1,0 +1,4739 @@
+{
+  "version": "1.0.0",
+  "project": {
+    "name": "cognee",
+    "languages": [
+      "python",
+      "baml",
+      "javascript",
+      "shell"
+    ],
+    "frameworks": [
+      "FastAPI",
+      "Starlette",
+      "SQLAlchemy",
+      "Alembic",
+      "Pydantic",
+      "Uvicorn",
+      "dlt",
+      "FastMCP",
+      "fastapi-users"
+    ],
+    "description": "Cognee is an open-source AI memory platform: it ingests documents, code, conversations and synced third-party sources into a self-hosted, permission-scoped knowledge graph with vector indexes, lets agents recall and search that memory, improves it from session feedback, and exposes it through a Python SDK, HTTP API, CLI and MCP server.",
+    "analyzedAt": "2026-11-28T21:17:11.129784+00:00",
+    "gitCommitHash": "93594557abbcb8388df9e8adbc6012daedd16cca"
+  },
+  "nodes": [
+    {
+      "id": "domain:knowledge-ingestion",
+      "type": "domain",
+      "name": "Knowledge Ingestion & Graph Construction",
+      "summary": "Turns raw inputs (text, files, folders, URLs, code repositories, dlt sources) into dataset-scoped Data records and then into a knowledge graph of DataPoints with vector indexes. Covers the remember() one-call write path, the add() ingestion pipeline, cognify() graph extraction, code-graph building and in-place document updates.",
+      "tags": [
+        "ingestion",
+        "cognify",
+        "knowledge-graph",
+        "write-path"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": [
+          "Data",
+          "Dataset",
+          "Document",
+          "DocumentChunk",
+          "DataPoint",
+          "Entity",
+          "EntityType",
+          "Edge",
+          "KnowledgeGraph",
+          "TextSummary",
+          "NodeSet",
+          "CodeRepository",
+          "PipelineRun",
+          "Task"
+        ],
+        "businessRules": [
+          "Data items are deduplicated by content hash within a dataset and keep a stable data_id",
+          "Writes require write permission on an existing dataset or create a new dataset owned by the caller",
+          "Remote callers may not read server-local file paths unless ACCEPT_LOCAL_FILE_PATH admits them; URLs are fetched only after SSRF validation",
+          "Node set names are validated before ingestion",
+          "DataPoint ids are identity-derived so the same entity merges instead of duplicating",
+          "Each data item is routed by document class to exactly one cognify route: standard, DLT source, code or code repo",
+          "An incremental update must reassemble byte-exactly into the new text, otherwise update() falls back to a full forget/add/cognify rebuild"
+        ],
+        "crossDomainInteractions": [
+          "Authorizes target datasets through Identity & Access before every write",
+          "Hands session-bound entries to Session Memory & Self-Improvement and schedules automatic improve()",
+          "Produces the graph and vector indexes that Memory Retrieval searches",
+          "Receives dlt-source items synced by Source Integrations",
+          "Shares provenance and deletion ledgers with Dataset Lifecycle when memory is forgotten"
+        ]
+      }
+    },
+    {
+      "id": "flow:remember-data",
+      "type": "flow",
+      "name": "Remember Data",
+      "summary": "One-call write path: routes inputs to add + cognify (or to session memory, skills, presort reports or a remote Cognee Cloud instance) and returns a promise-like RememberResult that can run in the background.",
+      "tags": [
+        "remember",
+        "sdk",
+        "write-path"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.remember() / POST /api/v1/remember",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:remember-data:validate-and-route-input",
+      "type": "step",
+      "name": "Validate and route input",
+      "summary": "Checks node_set conflicts, presort markers, server-path access and estimates data size before choosing the session, skill, presort or add+cognify path.",
+      "tags": [
+        "validation",
+        "routing"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        1096,
+        1606
+      ]
+    },
+    {
+      "id": "step:remember-data:resolve-user-and-datasets",
+      "type": "step",
+      "name": "Resolve user and authorized datasets",
+      "summary": "Resolves the caller and loads or creates the write-authorized target datasets.",
+      "tags": [
+        "authorization",
+        "datasets"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/pipelines/layers/resolve_authorized_user_datasets.py",
+      "lineRange": [
+        14,
+        54
+      ]
+    },
+    {
+      "id": "step:remember-data:materialize-inline-skills",
+      "type": "step",
+      "name": "Materialize inline skills",
+      "summary": "Writes inline SKILL.md markdown into a deterministic per-dataset folder so skills are ingested like files.",
+      "tags": [
+        "skills"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        1625,
+        1643
+      ]
+    },
+    {
+      "id": "step:remember-data:run-add-and-cognify",
+      "type": "step",
+      "name": "Run add and cognify",
+      "summary": "Core implementation that ingests the data via add() and builds the graph via cognify(), recording the operation and anchoring background tasks.",
+      "tags": [
+        "add",
+        "cognify",
+        "orchestration"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        1646,
+        2517
+      ]
+    },
+    {
+      "id": "step:remember-data:schedule-auto-improve",
+      "type": "step",
+      "name": "Schedule automatic improve",
+      "summary": "Applies the auto-improve debounce by entry count and time for session-bound writes and advances the watermark.",
+      "tags": [
+        "improve",
+        "debounce"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        432,
+        469
+      ]
+    },
+    {
+      "id": "step:remember-data:return-remember-result",
+      "type": "step",
+      "name": "Return RememberResult",
+      "summary": "Returns a printable, serializable result that can be awaited until a background pipeline finishes.",
+      "tags": [
+        "result",
+        "background"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        801,
+        1093
+      ]
+    },
+    {
+      "id": "flow:ingest-data-with-add",
+      "type": "flow",
+      "name": "Ingest Data with add()",
+      "summary": "First half of the classic write path: resolves files, directories and dlt sources, authorizes the dataset and runs the ingestion pipeline that stores, classifies and deduplicates each item into Data rows.",
+      "tags": [
+        "add",
+        "ingestion",
+        "pipeline"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.add() / POST /api/v1/add",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:ingest-data-with-add:resolve-data-directories",
+      "type": "step",
+      "name": "Resolve directories into files",
+      "summary": "Expands directory inputs into their contained files after local path safety checks.",
+      "tags": [
+        "filesystem",
+        "validation"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/tasks/ingestion/resolve_data_directories.py",
+      "lineRange": [
+        37,
+        177
+      ]
+    },
+    {
+      "id": "step:ingest-data-with-add:authorize-target-dataset",
+      "type": "step",
+      "name": "Authorize target dataset",
+      "summary": "Resolves the authorized user and dataset the ingestion will write into.",
+      "tags": [
+        "authorization"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/pipelines/layers/resolve_authorized_user_dataset.py",
+      "lineRange": [
+        9,
+        30
+      ]
+    },
+    {
+      "id": "step:ingest-data-with-add:save-item-to-storage",
+      "type": "step",
+      "name": "Save item to storage",
+      "summary": "Stores each data item in cognee file storage, fetching URLs after SSRF validation and gating local server paths.",
+      "tags": [
+        "storage",
+        "security"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/ingestion/save_data_item_to_storage.py",
+      "lineRange": [
+        116,
+        194
+      ]
+    },
+    {
+      "id": "step:ingest-data-with-add:convert-with-loader",
+      "type": "step",
+      "name": "Convert with a loader",
+      "summary": "Picks a loader by extension and MIME type and converts the item into a processed text file.",
+      "tags": [
+        "loaders",
+        "conversion"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/ingestion/data_item_to_text_file.py",
+      "lineRange": [
+        87,
+        144
+      ]
+    },
+    {
+      "id": "step:ingest-data-with-add:classify-and-identify",
+      "type": "step",
+      "name": "Classify and identify item",
+      "summary": "Classifies the ingested item and derives its deterministic content-hash identity for deduplication.",
+      "tags": [
+        "deduplication",
+        "classification"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/ingestion/classify.py",
+      "lineRange": [
+        11,
+        44
+      ]
+    },
+    {
+      "id": "step:ingest-data-with-add:write-data-rows",
+      "type": "step",
+      "name": "Write or merge Data rows",
+      "summary": "Validates node sets, resolves dataset permissions, creates or merges Data rows and removes replaced files.",
+      "tags": [
+        "relational",
+        "deduplication"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/ingestion/ingest_data.py",
+      "lineRange": [
+        216,
+        693
+      ]
+    },
+    {
+      "id": "step:ingest-data-with-add:execute-pipeline",
+      "type": "step",
+      "name": "Execute ingestion pipeline",
+      "summary": "Runs the task list as one tracked pipeline run with start, progress, completion and error logging, blocking or in the background.",
+      "tags": [
+        "pipeline",
+        "orchestration"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/pipelines/operations/run_tasks.py",
+      "lineRange": [
+        173,
+        625
+      ]
+    },
+    {
+      "id": "flow:cognify-knowledge-graph",
+      "type": "flow",
+      "name": "Cognify Data into a Knowledge Graph",
+      "summary": "Second half of the write path: routes ingested items to the standard, DLT or code task lists, chunks text, extracts entities and relationships with the LLM (or GLiNER), summarizes chunks and stores deduplicated nodes and edges in the graph and vector stores.",
+      "tags": [
+        "cognify",
+        "graph-extraction",
+        "llm"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.cognify() / POST /api/v1/cognify",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:cognify-knowledge-graph:resolve-config-and-route",
+      "type": "step",
+      "name": "Resolve configuration and route items",
+      "summary": "Resolves extractor, chunker, summary method and ontology settings and maps each data item to its cognify route.",
+      "tags": [
+        "configuration",
+        "routing"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/cognify/cognify.py",
+      "lineRange": [
+        385,
+        990
+      ]
+    },
+    {
+      "id": "step:cognify-knowledge-graph:classify-documents",
+      "type": "step",
+      "name": "Classify documents",
+      "summary": "Classifies Data items into typed Document classes by extension and metadata.",
+      "tags": [
+        "documents",
+        "classification"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/tasks/documents/classify_documents.py",
+      "lineRange": [
+        135,
+        179
+      ]
+    },
+    {
+      "id": "step:cognify-knowledge-graph:chunk-documents",
+      "type": "step",
+      "name": "Chunk documents",
+      "summary": "Cuts documents into token-bounded, paragraph-aware chunks and persists token counts.",
+      "tags": [
+        "chunking"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/documents/extract_chunks_from_documents.py",
+      "lineRange": [
+        34,
+        80
+      ]
+    },
+    {
+      "id": "step:cognify-knowledge-graph:extract-graph",
+      "type": "step",
+      "name": "Extract knowledge graph per chunk",
+      "summary": "Asks the LLM for a KnowledgeGraph per chunk using the configured graph model and prompt, with temporal hints.",
+      "tags": [
+        "llm",
+        "extraction"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/graph/extract_graph_from_data.py",
+      "lineRange": [
+        235,
+        304
+      ]
+    },
+    {
+      "id": "step:cognify-knowledge-graph:resolve-ontology-and-integrate",
+      "type": "step",
+      "name": "Resolve ontology and integrate chunk graphs",
+      "summary": "Converts extracted graphs into linked Entity/EntityType DataPoints with deterministic ids, resolved against the ontology.",
+      "tags": [
+        "ontology",
+        "datapoints"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/graph/extract_graph_from_data.py",
+      "lineRange": [
+        116,
+        231
+      ]
+    },
+    {
+      "id": "step:cognify-knowledge-graph:summarize-chunks",
+      "type": "step",
+      "name": "Summarize chunks",
+      "summary": "Generates deterministic-id TextSummary objects per chunk concurrently inside a pipeline stage.",
+      "tags": [
+        "summarization",
+        "llm"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/summarization/summarize_text.py",
+      "lineRange": [
+        16,
+        72
+      ]
+    },
+    {
+      "id": "step:cognify-knowledge-graph:store-and-index-datapoints",
+      "type": "step",
+      "name": "Store and index data points",
+      "summary": "Deduplicates nodes and edges, upserts them into the graph store, indexes them in the vector store and records provenance.",
+      "tags": [
+        "storage",
+        "vector-index",
+        "provenance"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/storage/add_data_points.py",
+      "lineRange": [
+        89,
+        490
+      ]
+    },
+    {
+      "id": "flow:build-code-graph",
+      "type": "flow",
+      "name": "Build a Code Graph from a Repository",
+      "summary": "Ingests a local or hosted code repository as a single code_repo manifest and runs the external enola extractor to load typed code entities (modules, symbols, routes) and their relations into the graph incrementally.",
+      "tags": [
+        "code-graph",
+        "enola",
+        "repository"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.remember(content_type='code') / cognify CODE_REPO route",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:build-code-graph:resolve-repo-source",
+      "type": "step",
+      "name": "Resolve repository source",
+      "summary": "Validates a local path or shallow-clones a GitHub/GitLab URL with branch validation and credential redaction.",
+      "tags": [
+        "git",
+        "clone"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/code_graph/resolve_repo.py",
+      "lineRange": [
+        293,
+        459
+      ]
+    },
+    {
+      "id": "step:build-code-graph:build-repo-manifest",
+      "type": "step",
+      "name": "Build repository manifest",
+      "summary": "Partitions the project into code, document and skipped files and builds the repo-level DataItem with a combined content hash.",
+      "tags": [
+        "manifest",
+        "partitioning"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/code_graph/code_repo.py",
+      "lineRange": [
+        273,
+        361
+      ]
+    },
+    {
+      "id": "step:build-code-graph:add-code-repository",
+      "type": "step",
+      "name": "Store code_repo Data row",
+      "summary": "Stores the resolved repository as one code_repo Data row via add() without cognifying it.",
+      "tags": [
+        "ingestion"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/tasks/code_graph/code_repo.py",
+      "lineRange": [
+        399,
+        447
+      ]
+    },
+    {
+      "id": "step:build-code-graph:run-enola",
+      "type": "step",
+      "name": "Run enola snapshot generation",
+      "summary": "Runs the enola CLI over the repository or dataset cluster and returns its snapshot directory.",
+      "tags": [
+        "enola",
+        "subprocess"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/tasks/code_graph/enola.py",
+      "lineRange": [
+        177,
+        204
+      ]
+    },
+    {
+      "id": "step:build-code-graph:map-facts-to-datapoints",
+      "type": "step",
+      "name": "Map facts to DataPoints",
+      "summary": "Streams enola facts into typed CodeGraphEntity DataPoints with deterministic ids, one CodeRepository per repo first.",
+      "tags": [
+        "mapping",
+        "datapoints"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/code_graph/extract_code_graph.py",
+      "lineRange": [
+        174,
+        325
+      ]
+    },
+    {
+      "id": "step:build-code-graph:load-code-graph",
+      "type": "step",
+      "name": "Load code graph incrementally",
+      "summary": "Writes only new and changed nodes, inserts typed relation edges, sweeps stale nodes and stamps the snapshot identity.",
+      "tags": [
+        "incremental",
+        "graph-write"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/code_graph/extract_code_graph.py",
+      "lineRange": [
+        1049,
+        1099
+      ]
+    },
+    {
+      "id": "flow:update-document",
+      "type": "flow",
+      "name": "Update an Existing Document",
+      "summary": "Replaces a document's content while keeping its data_id: tries a chunk-level incremental update and otherwise falls back to a full forget, re-add and re-cognify rebuild.",
+      "tags": [
+        "update",
+        "incremental",
+        "documents"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.update() / PATCH /api/v1/update",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:update-document:decide-update-path",
+      "type": "step",
+      "name": "Decide update path",
+      "summary": "Resolves the document id and decides whether a full rebuild is mandatory before consulting the incremental engine.",
+      "tags": [
+        "routing"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/update/update.py",
+      "lineRange": [
+        42,
+        416
+      ]
+    },
+    {
+      "id": "step:update-document:stage-new-content",
+      "type": "step",
+      "name": "Stage new content",
+      "summary": "Runs replacement input through ingestion loaders into content-addressed storage without touching the Data row.",
+      "tags": [
+        "staging",
+        "loaders"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/update/incremental.py",
+      "lineRange": [
+        565,
+        623
+      ]
+    },
+    {
+      "id": "step:update-document:plan-chunk-diff",
+      "type": "step",
+      "name": "Plan chunk diff",
+      "summary": "Reads old state, plans the chunk diff via a swappable policy and proves no content loss.",
+      "tags": [
+        "diff",
+        "planning"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/update/incremental.py",
+      "lineRange": [
+        960,
+        1093
+      ]
+    },
+    {
+      "id": "step:update-document:validate-reassembly",
+      "type": "step",
+      "name": "Validate byte-exact reassembly",
+      "summary": "Refuses a plan whose chunks do not reassemble byte-exactly into the new text.",
+      "tags": [
+        "validation"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/update/incremental.py",
+      "lineRange": [
+        1096,
+        1131
+      ]
+    },
+    {
+      "id": "step:update-document:extract-fresh-chunks",
+      "type": "step",
+      "name": "Extract fresh chunks",
+      "summary": "Runs the extract-and-summarize step only for new chunks with the selected extractor.",
+      "tags": [
+        "extraction",
+        "llm"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/update/incremental.py",
+      "lineRange": [
+        399,
+        465
+      ]
+    },
+    {
+      "id": "step:update-document:write-and-publish",
+      "type": "step",
+      "name": "Write and publish",
+      "summary": "Stores fresh chunks, retires replaced ones, renumbers survivors and publishes the row in one transaction.",
+      "tags": [
+        "transaction",
+        "graph-write"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/update/incremental.py",
+      "lineRange": [
+        1185,
+        1334
+      ]
+    },
+    {
+      "id": "domain:memory-retrieval",
+      "type": "domain",
+      "name": "Memory Retrieval & Question Answering",
+      "summary": "Reads memory back: recall() auto-routes a natural-language query across session memory and the knowledge graph, while search() runs an explicit SearchType over authorized datasets. Retrievers (graph completion, chunks, hybrid, temporal, cypher, code) build context and optionally an LLM answer with source evidence.",
+      "tags": [
+        "retrieval",
+        "search",
+        "recall",
+        "rag"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": [
+          "SearchType",
+          "RouteDecision",
+          "RoutingConstraints",
+          "Retriever",
+          "GraphCompletionRetriever",
+          "CogneeGraph memory fragment",
+          "Triplet",
+          "SearchResultPayload",
+          "SearchHistory"
+        ],
+        "businessRules": [
+          "Searches only run over datasets the caller may read, each in its own database context",
+          "Without an LLM, completion search types degrade to only_context or retrieval-only types",
+          "Cypher search is allowed only when the deployment permits it",
+          "Search types that cannot honor a node_name scope fall back to the default route",
+          "Unmatched queries route to HYBRID_COMPLETION",
+          "Search history logging is skipped when disabled"
+        ],
+        "crossDomainInteractions": [
+          "Uses Identity & Access to authorize readable datasets",
+          "Reads graph and vector stores built by Knowledge Ingestion",
+          "Delegates session-aware completion and session keyword lookups to Session Memory & Self-Improvement",
+          "Serves answers to Source Integrations (Slack @cognee, Linear agent sessions)",
+          "Is exercised end to end by Evaluation & Benchmarking"
+        ]
+      }
+    },
+    {
+      "id": "flow:recall-memory",
+      "type": "flow",
+      "name": "Recall with Auto-Routing",
+      "summary": "Public recall(): validates arguments, resolves users and datasets, searches session QA and agent traces, auto-routes the query to a SearchType and assembles a structured response.",
+      "tags": [
+        "recall",
+        "auto-routing",
+        "session"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.recall() / POST /api/v1/recall",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:recall-memory:normalize-scope",
+      "type": "step",
+      "name": "Validate arguments and normalize scope",
+      "summary": "Resolves deprecated search types, normalizes the memory scope and node_name scoping.",
+      "tags": [
+        "validation",
+        "scope"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/memory/entries.py",
+      "lineRange": [
+        244,
+        295
+      ]
+    },
+    {
+      "id": "step:recall-memory:search-session-qa",
+      "type": "step",
+      "name": "Search session QA entries",
+      "summary": "Keyword-searches session-cache QA entries and returns top matches tagged as session results.",
+      "tags": [
+        "session",
+        "keyword-search"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/recall/recall.py",
+      "lineRange": [
+        255,
+        310
+      ]
+    },
+    {
+      "id": "step:recall-memory:search-agent-traces",
+      "type": "step",
+      "name": "Search agent traces",
+      "summary": "Keyword-searches agent-trace steps across function names, params, return values and feedback.",
+      "tags": [
+        "agent-trace"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/recall/recall.py",
+      "lineRange": [
+        313,
+        383
+      ]
+    },
+    {
+      "id": "step:recall-memory:route-query",
+      "type": "step",
+      "name": "Route query to a search type",
+      "summary": "Classifies the query with ordered, LLM-free rules and applies LLM, Cypher and scope constraints to produce a RouteDecision.",
+      "tags": [
+        "routing",
+        "rules"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/recall/query_router.py",
+      "lineRange": [
+        337,
+        362
+      ]
+    },
+    {
+      "id": "step:recall-memory:run-graph-search",
+      "type": "step",
+      "name": "Run graph search",
+      "summary": "Searches the knowledge graph with the routed type, permissions and overrides, adding warmup or partial-memory markers.",
+      "tags": [
+        "search",
+        "graph"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/recall/recall.py",
+      "lineRange": [
+        462,
+        1314
+      ]
+    },
+    {
+      "id": "step:recall-memory:record-operation",
+      "type": "step",
+      "name": "Record operation and telemetry",
+      "summary": "Records the recall operation and best-effort telemetry for usage tracking.",
+      "tags": [
+        "telemetry",
+        "operations"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/operations/record_operation.py",
+      "lineRange": [
+        221,
+        288
+      ]
+    },
+    {
+      "id": "flow:search-by-type",
+      "type": "flow",
+      "name": "Search by Explicit Search Type",
+      "summary": "Public search(): validates the search type, resolves authorized datasets, fans the query out per dataset in its own database context, runs the mapped retriever and logs search history.",
+      "tags": [
+        "search",
+        "retrievers",
+        "multi-dataset"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.search() / POST /api/v1/search",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:search-by-type:validate-and-resolve-user",
+      "type": "step",
+      "name": "Validate type and resolve caller",
+      "summary": "Validates the search type, applies node-name scoping and per-call LLM/embedding overrides and resolves the caller.",
+      "tags": [
+        "validation"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/search/search.py",
+      "lineRange": [
+        43,
+        457
+      ]
+    },
+    {
+      "id": "step:search-by-type:authorize-datasets",
+      "type": "step",
+      "name": "Authorize readable datasets",
+      "summary": "Resolves the existing datasets the user may read and routes the query to them.",
+      "tags": [
+        "authorization"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/search/methods/search.py",
+      "lineRange": [
+        221,
+        317
+      ]
+    },
+    {
+      "id": "step:search-by-type:search-each-dataset",
+      "type": "step",
+      "name": "Search each dataset in context",
+      "summary": "Binds each dataset's graph/vector databases and collects per-dataset results or no-data payloads.",
+      "tags": [
+        "dataset-isolation"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/search/methods/search.py",
+      "lineRange": [
+        402,
+        646
+      ]
+    },
+    {
+      "id": "step:search-by-type:select-retriever",
+      "type": "step",
+      "name": "Select retriever for search type",
+      "summary": "Maps the SearchType to a retriever instance (graph, chunk, hybrid, temporal, cypher, code and more).",
+      "tags": [
+        "retrievers",
+        "factory"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/search/methods/get_search_type_retriever_instance.py",
+      "lineRange": [
+        88,
+        505
+      ]
+    },
+    {
+      "id": "step:search-by-type:produce-retriever-output",
+      "type": "step",
+      "name": "Produce retriever output",
+      "summary": "Runs the retriever, attaches source evidence, builds only-context prompts or session-aware completions.",
+      "tags": [
+        "completion",
+        "evidence"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/search/methods/get_retriever_output.py",
+      "lineRange": [
+        95,
+        159
+      ]
+    },
+    {
+      "id": "step:search-by-type:log-search-history",
+      "type": "step",
+      "name": "Log search history",
+      "summary": "Logs the query and its extracted completion as search history when enabled.",
+      "tags": [
+        "history"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/search/operations/log_search_history.py",
+      "lineRange": [
+        18,
+        49
+      ]
+    },
+    {
+      "id": "flow:graph-completion-answer",
+      "type": "flow",
+      "name": "Answer from Graph Triplets",
+      "summary": "Graph completion retrieval: vector-searches nodes and edges, projects a memory fragment, ranks triplets by importance and asks the LLM to answer from the rendered edges.",
+      "tags": [
+        "graph-completion",
+        "triplets",
+        "llm"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "SearchType.GRAPH_COMPLETION (via search/recall)",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:graph-completion-answer:vector-search-nodes-edges",
+      "type": "step",
+      "name": "Vector-search nodes and edges",
+      "summary": "Validates queries and runs node and edge vector search as the entry of triplet search.",
+      "tags": [
+        "vector-search"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/retrieval/utils/brute_force_triplet_search.py",
+      "lineRange": [
+        232,
+        438
+      ]
+    },
+    {
+      "id": "step:graph-completion-answer:project-memory-fragment",
+      "type": "step",
+      "name": "Project memory fragment",
+      "summary": "Creates a CogneeGraph memory fragment from the graph engine with optional node-set scoping.",
+      "tags": [
+        "graph-projection"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/retrieval/utils/brute_force_triplet_search.py",
+      "lineRange": [
+        51,
+        125
+      ]
+    },
+    {
+      "id": "step:graph-completion-answer:rank-triplets",
+      "type": "step",
+      "name": "Rank top triplets",
+      "summary": "Maps vector distances onto the fragment and computes top-k triplets by importance.",
+      "tags": [
+        "ranking"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/retrieval/utils/brute_force_triplet_search.py",
+      "lineRange": [
+        128,
+        229
+      ]
+    },
+    {
+      "id": "step:graph-completion-answer:render-and-complete",
+      "type": "step",
+      "name": "Render context and complete",
+      "summary": "Renders edges to text with global context and conflict blocks and generates the completion.",
+      "tags": [
+        "completion",
+        "prompt"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/retrieval/graph_completion_retriever.py",
+      "lineRange": [
+        62,
+        590
+      ]
+    },
+    {
+      "id": "flow:openai-compatible-responses",
+      "type": "flow",
+      "name": "OpenAI-Compatible Responses",
+      "summary": "Responses endpoint that forwards input to an LLM with search and cognify tools and executes each tool call as the authenticated caller.",
+      "tags": [
+        "responses-api",
+        "tool-calls",
+        "openai"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/responses",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:openai-compatible-responses:forward-to-llm",
+      "type": "step",
+      "name": "Forward input with default tools",
+      "summary": "Sends the input to the model with the DEFAULT_TOOLS search and cognify function schemas.",
+      "tags": [
+        "llm",
+        "tools"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/responses/routers/get_responses_router.py",
+      "lineRange": [
+        29,
+        180
+      ]
+    },
+    {
+      "id": "step:openai-compatible-responses:dispatch-tool-call",
+      "type": "step",
+      "name": "Dispatch tool call",
+      "summary": "Parses the tool call, decodes its JSON arguments and routes to the search or cognify handler.",
+      "tags": [
+        "dispatch"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/responses/dispatch_function.py",
+      "lineRange": [
+        17,
+        41
+      ]
+    },
+    {
+      "id": "step:openai-compatible-responses:handle-search-call",
+      "type": "step",
+      "name": "Handle search call",
+      "summary": "Maps tool arguments to a SearchType and calls cognee search for the user.",
+      "tags": [
+        "search"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/responses/dispatch_function.py",
+      "lineRange": [
+        44,
+        82
+      ]
+    },
+    {
+      "id": "step:openai-compatible-responses:handle-cognify-call",
+      "type": "step",
+      "name": "Handle cognify call",
+      "summary": "Optionally adds the supplied text and cognifies the target datasets.",
+      "tags": [
+        "cognify"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/responses/dispatch_function.py",
+      "lineRange": [
+        85,
+        105
+      ]
+    },
+    {
+      "id": "domain:session-memory-improvement",
+      "type": "domain",
+      "name": "Session Memory & Self-Improvement",
+      "summary": "Short-term session memory of Q&A turns, agent traces, feedback and session-context lessons, plus the improve() self-improvement loop that bridges sessions into the permanent graph: feedback weights, persisting QA and traces, distilling lessons, user preferences and global context indexes.",
+      "tags": [
+        "sessions",
+        "improve",
+        "feedback",
+        "memify"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": [
+          "Session",
+          "QA entry",
+          "Agent trace step",
+          "Feedback",
+          "Session context entry",
+          "Lesson",
+          "ImproveResult",
+          "StageResult",
+          "Watermark",
+          "SessionRecord"
+        ],
+        "businessRules": [
+          "A session is bound to one dataset on first write and keeps that binding",
+          "persist_session_qa is the single fail-closed improve stage; other stage failures are recorded, not raised",
+          "improve() runs under dataset and session locks",
+          "Stages skip when watermarks show nothing new since the last run",
+          "Only entries with non-negative net helpfulness and sufficient confidence are distilled into lessons",
+          "Automatic improve fires only when debounce thresholds on new QA entries and elapsed time are met"
+        ],
+        "crossDomainInteractions": [
+          "Receives session entries and auto-improve triggers from Knowledge Ingestion (remember with session_id)",
+          "Cognifies session QA, traces and lessons through Knowledge Ingestion",
+          "Provides session-aware completion and session search to Memory Retrieval",
+          "Sessions contaminated by deleted data are invalidated by Dataset Lifecycle"
+        ]
+      }
+    },
+    {
+      "id": "flow:capture-session-entry",
+      "type": "flow",
+      "name": "Capture a Session Memory Entry",
+      "summary": "remember() with a session_id stores typed QA, trace, feedback, node-set or skill-run entries in the session cache after binding the session to its authorized dataset.",
+      "tags": [
+        "session",
+        "capture",
+        "remember"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "cognee.remember(entry, session_id=...)",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:capture-session-entry:dispatch-entry",
+      "type": "step",
+      "name": "Dispatch typed entry",
+      "summary": "Sends a typed MemoryEntry to the remote cloud client or the in-process SessionManager.",
+      "tags": [
+        "dispatch"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        472,
+        524
+      ]
+    },
+    {
+      "id": "step:capture-session-entry:resolve-entry-dataset",
+      "type": "step",
+      "name": "Resolve and authorize session dataset",
+      "summary": "Resolves the writable dataset the session entry targets based on the session's binding.",
+      "tags": [
+        "authorization"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        538,
+        583
+      ]
+    },
+    {
+      "id": "step:capture-session-entry:bind-session",
+      "type": "step",
+      "name": "Bind session to dataset",
+      "summary": "Atomically binds an unbound session to a dataset before the write.",
+      "tags": [
+        "binding"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        586,
+        606
+      ]
+    },
+    {
+      "id": "step:capture-session-entry:store-in-session-manager",
+      "type": "step",
+      "name": "Store via SessionManager",
+      "summary": "Routes QA, trace, feedback and skill-run entries to the matching SessionManager method over the cache engine.",
+      "tags": [
+        "cache",
+        "session-manager"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/remember/remember.py",
+      "lineRange": [
+        609,
+        798
+      ]
+    },
+    {
+      "id": "step:capture-session-entry:decide-auto-improve",
+      "type": "step",
+      "name": "Decide automatic improve",
+      "summary": "Decides from new QA counts and a persisted watermark whether to launch the improve bridge.",
+      "tags": [
+        "debounce",
+        "improve"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/remember/auto_improve_debounce.py",
+      "lineRange": [
+        109,
+        178
+      ]
+    },
+    {
+      "id": "flow:session-aware-completion",
+      "type": "flow",
+      "name": "Answer a Session-Aware Turn",
+      "summary": "A completion inside a session: analyzes the user message for feedback, updates session context, selects history, generates the answer and commits the QA row, sequentially or as a concurrent turn.",
+      "tags": [
+        "session",
+        "completion",
+        "feedback-detection"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "search/recall with session_id",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:session-aware-completion:choose-runner",
+      "type": "step",
+      "name": "Choose concurrent or sequential runner",
+      "summary": "Routes the call to the concurrent or sequential session runner based on mode and retriever eligibility.",
+      "tags": [
+        "routing"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/retrieval/session_aware_completion.py",
+      "lineRange": [
+        478,
+        504
+      ]
+    },
+    {
+      "id": "step:session-aware-completion:prepare-turn",
+      "type": "step",
+      "name": "Analyze turn and apply feedback",
+      "summary": "Runs LLM turn analysis, rates previously served context and applies candidate context updates.",
+      "tags": [
+        "feedback",
+        "llm"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/infrastructure/session/session_turn.py",
+      "lineRange": [
+        417,
+        506
+      ]
+    },
+    {
+      "id": "step:session-aware-completion:select-history",
+      "type": "step",
+      "name": "Select session history",
+      "summary": "Merges recent turns with vector-recalled ones for the prompt.",
+      "tags": [
+        "history",
+        "vector-search"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/infrastructure/session/session_turn.py",
+      "lineRange": [
+        102,
+        149
+      ]
+    },
+    {
+      "id": "step:session-aware-completion:build-session-prompt",
+      "type": "step",
+      "name": "Build session prompt",
+      "summary": "Assembles the prompt from history, user preferences and the active session-context block.",
+      "tags": [
+        "prompt"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/infrastructure/session/session_turn.py",
+      "lineRange": [
+        194,
+        244
+      ]
+    },
+    {
+      "id": "step:session-aware-completion:generate-answer",
+      "type": "step",
+      "name": "Generate session answer",
+      "summary": "Generates the answer for the turn with optional context summary.",
+      "tags": [
+        "llm",
+        "completion"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/infrastructure/session/session_turn.py",
+      "lineRange": [
+        152,
+        191
+      ]
+    },
+    {
+      "id": "step:session-aware-completion:commit-turn",
+      "type": "step",
+      "name": "Commit context updates and QA row",
+      "summary": "Applies context updates and stores the QA pair, fail-open since the answer already exists.",
+      "tags": [
+        "persistence"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/infrastructure/session/session_concurrent_turn.py",
+      "lineRange": [
+        254,
+        308
+      ]
+    },
+    {
+      "id": "flow:run-improve-loop",
+      "type": "flow",
+      "name": "Run the Self-Improvement Loop",
+      "summary": "improve() resolves user, dataset and sessions, takes locks and runs the registered stages in order, returning a per-stage ImproveResult; can forward to a remote instance or run in the background.",
+      "tags": [
+        "improve",
+        "stages",
+        "self-improvement"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.improve() / POST /api/v1/improve",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:run-improve-loop:resolve-improve-inputs",
+      "type": "step",
+      "name": "Resolve improve inputs",
+      "summary": "Resolves the user, authorized dataset, sessions and legacy tasks into frozen run inputs, running migrations first.",
+      "tags": [
+        "inputs",
+        "authorization"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/improve/improve.py",
+      "lineRange": [
+        448,
+        520
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:acquire-locks",
+      "type": "step",
+      "name": "Acquire dataset and session locks",
+      "summary": "Takes the dataset lock and improve locks for all sessions before any stage runs.",
+      "tags": [
+        "locking"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/infrastructure/locks/session_lock.py",
+      "lineRange": [
+        123,
+        139
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:apply-feedback-weights",
+      "type": "step",
+      "name": "Apply feedback weights",
+      "summary": "Stage 1: adjusts feedback_weight on graph elements used by scored answers when the adapter supports it.",
+      "tags": [
+        "feedback",
+        "graph"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/improve/stages.py",
+      "lineRange": [
+        129,
+        156
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:persist-session-qa",
+      "type": "step",
+      "name": "Persist session QA",
+      "summary": "Stage 2: cognifies session Q&A into the graph; the single fail-closed stage.",
+      "tags": [
+        "cognify",
+        "sessions"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/improve/stages.py",
+      "lineRange": [
+        159,
+        187
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:persist-agent-traces",
+      "type": "step",
+      "name": "Persist agent traces",
+      "summary": "Stage 3: cognifies per-step agent trace feedback, skipping when watermarks show nothing new.",
+      "tags": [
+        "agent-trace"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/improve/stages.py",
+      "lineRange": [
+        196,
+        292
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:distill-sessions-stage",
+      "type": "step",
+      "name": "Distill sessions",
+      "summary": "Stage 5: distills each session's gated guidance into lessons and publishes session summaries.",
+      "tags": [
+        "distillation"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/improve/stages.py",
+      "lineRange": [
+        371,
+        476
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:build-global-context-index",
+      "type": "step",
+      "name": "Build global context index",
+      "summary": "Stage 9: builds retrieval-ready bucket and root summaries when the dataset changed since the last run.",
+      "tags": [
+        "summaries",
+        "index"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/improve/stages.py",
+      "lineRange": [
+        644,
+        696
+      ]
+    },
+    {
+      "id": "step:run-improve-loop:aggregate-improve-result",
+      "type": "step",
+      "name": "Aggregate ImproveResult",
+      "summary": "Collects stage results in registry order with overall status and background waiting.",
+      "tags": [
+        "result"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/improve/result.py",
+      "lineRange": [
+        212,
+        335
+      ]
+    },
+    {
+      "id": "flow:distill-session-lessons",
+      "type": "flow",
+      "name": "Distill a Session into Lessons",
+      "summary": "Turns a finished session's gated context entries and QA turns into standalone lesson documents in the knowledge graph: load, curate via LLM, dedupe, judge each lesson, publish and advance the watermark.",
+      "tags": [
+        "distillation",
+        "lessons",
+        "llm"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "improve() DistillSessionsStage",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:distill-session-lessons:resolve-distillation-scope",
+      "type": "step",
+      "name": "Resolve distillation scope",
+      "summary": "Resolves the user and the authorized dataset lessons land in.",
+      "tags": [
+        "authorization"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/session_distillation/distill.py",
+      "lineRange": [
+        189,
+        233
+      ]
+    },
+    {
+      "id": "step:distill-session-lessons:load-distillable-entries",
+      "type": "step",
+      "name": "Load distillable entries",
+      "summary": "Loads the session's context entries and keeps only distillable ones.",
+      "tags": [
+        "gating"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/session_distillation/distill.py",
+      "lineRange": [
+        246,
+        265
+      ]
+    },
+    {
+      "id": "step:distill-session-lessons:propose-lessons",
+      "type": "step",
+      "name": "Propose lessons",
+      "summary": "Packs inputs into curator batches and runs curator LLM calls concurrently.",
+      "tags": [
+        "curation",
+        "llm"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/session_distillation/distill.py",
+      "lineRange": [
+        617,
+        673
+      ]
+    },
+    {
+      "id": "step:distill-session-lessons:accept-lessons",
+      "type": "step",
+      "name": "Judge and accept lessons",
+      "summary": "Gathers novelty and glossary context via vector search and runs the writer/rejecter per proposed lesson.",
+      "tags": [
+        "judging",
+        "llm"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/session_distillation/distill.py",
+      "lineRange": [
+        954,
+        1002
+      ]
+    },
+    {
+      "id": "step:distill-session-lessons:publish-lessons",
+      "type": "step",
+      "name": "Publish lessons",
+      "summary": "Stores accepted lessons as documents, cognifies them and replaces superseded coding lessons.",
+      "tags": [
+        "cognify",
+        "publishing"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/session_distillation/distill.py",
+      "lineRange": [
+        1116,
+        1184
+      ]
+    },
+    {
+      "id": "step:distill-session-lessons:advance-watermark",
+      "type": "step",
+      "name": "Advance distillation watermark",
+      "summary": "Records the run's gated entries as distilled once the run completed.",
+      "tags": [
+        "watermark"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/session_distillation/distill.py",
+      "lineRange": [
+        1198,
+        1214
+      ]
+    },
+    {
+      "id": "domain:identity-access-control",
+      "type": "domain",
+      "name": "Identity, Tenancy & Access Control",
+      "summary": "Users, agent sub-users, tenants and roles, plus dataset ACLs that decide who may read, write, delete or share each dataset. Authenticates HTTP callers by cookie JWT, bearer token or API key and binds the resolved principal to every memory operation.",
+      "tags": [
+        "users",
+        "permissions",
+        "multi-tenancy",
+        "authentication"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": [
+          "User",
+          "Agent sub-user",
+          "Tenant",
+          "Role",
+          "Permission",
+          "ACL",
+          "Principal",
+          "UserApiKey",
+          "Agent connection"
+        ],
+        "businessRules": [
+          "Every dataset belongs to an owner and is reachable only through ACL grants to the user, its agents, tenants or roles",
+          "Permission names are validated and duplicate ACL rows are not inserted",
+          "Multi-tenant mode forces authentication on",
+          "A user can only be added to a role of a tenant they belong to",
+          "Agent sub-users are one level deep, inherit the parent's tenant and cannot log in with a password",
+          "A password change revokes every existing JWT session",
+          "API keys are limited per user and may be stored hashed"
+        ],
+        "crossDomainInteractions": [
+          "Authorizes datasets for Knowledge Ingestion, Memory Retrieval, Session Memory and Dataset Lifecycle",
+          "Owns integration credentials' principals and plugin agent keys used by Source Integrations"
+        ]
+      }
+    },
+    {
+      "id": "flow:authenticate-caller",
+      "type": "flow",
+      "name": "Authenticate an API Caller",
+      "summary": "Logs a user in with email and password (JWT cookie or bearer token) or accepts an API key, and resolves the authenticated user on every request.",
+      "tags": [
+        "auth",
+        "jwt",
+        "api-key"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/auth/login",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:authenticate-caller:login-endpoint",
+      "type": "step",
+      "name": "Handle login request",
+      "summary": "Exchanges email and password for a JWT cookie/token via the client auth backend.",
+      "tags": [
+        "login"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/users/routers/get_auth_router.py",
+      "lineRange": [
+        11,
+        81
+      ]
+    },
+    {
+      "id": "step:authenticate-caller:verify-credentials",
+      "type": "step",
+      "name": "Verify credentials",
+      "summary": "Validates email and password through the fastapi-users manager and returns the active user.",
+      "tags": [
+        "password"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/authentication/methods/authenticate_user.py",
+      "lineRange": [
+        10,
+        26
+      ]
+    },
+    {
+      "id": "step:authenticate-caller:issue-password-bound-jwt",
+      "type": "step",
+      "name": "Issue password-bound JWT",
+      "summary": "Embeds an HMAC fingerprint of the password hash so a password change revokes the token.",
+      "tags": [
+        "jwt",
+        "security"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/users/authentication/password_bound_jwt_strategy.py",
+      "lineRange": [
+        36,
+        90
+      ]
+    },
+    {
+      "id": "step:authenticate-caller:create-api-key",
+      "type": "step",
+      "name": "Create API key",
+      "summary": "Enforces the per-user key limit, persists a new (optionally hashed) key and returns the plaintext once.",
+      "tags": [
+        "api-key"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/api_key/create_api_key.py",
+      "lineRange": [
+        44,
+        64
+      ]
+    },
+    {
+      "id": "step:authenticate-caller:resolve-authenticated-user",
+      "type": "step",
+      "name": "Resolve authenticated user",
+      "summary": "Returns the authenticated or default user per request according to the auth posture and binds it as trace owner.",
+      "tags": [
+        "request-context"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/users/methods/get_authenticated_user.py",
+      "lineRange": [
+        85,
+        125
+      ]
+    },
+    {
+      "id": "flow:share-dataset",
+      "type": "flow",
+      "name": "Share a Dataset with a Principal",
+      "summary": "Grants read, write, delete or share permission on datasets to a user, tenant or role, and resolves the datasets a principal can reach when it later operates.",
+      "tags": [
+        "permissions",
+        "acl",
+        "sharing"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/permissions/datasets/{principal_id}",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:share-dataset:grant-endpoint",
+      "type": "step",
+      "name": "Receive grant request",
+      "summary": "Permissions router endpoint that delegates dataset grants to the permissions module.",
+      "tags": [
+        "router"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/permissions/routers/get_permissions_router.py",
+      "lineRange": [
+        35,
+        807
+      ]
+    },
+    {
+      "id": "step:share-dataset:check-owner-can-share",
+      "type": "step",
+      "name": "Check owner can share",
+      "summary": "Resolves the principal and finds the datasets the requesting owner is allowed to share.",
+      "tags": [
+        "authorization"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/permissions/methods/authorized_give_permission_on_datasets.py",
+      "lineRange": [
+        10,
+        36
+      ]
+    },
+    {
+      "id": "step:share-dataset:insert-acl-entry",
+      "type": "step",
+      "name": "Insert ACL entry",
+      "summary": "Validates the permission name, creates the Permission row if needed and inserts the ACL entry once.",
+      "tags": [
+        "acl"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/permissions/methods/give_permission_on_dataset.py",
+      "lineRange": [
+        23,
+        74
+      ]
+    },
+    {
+      "id": "step:share-dataset:collect-permitted-datasets",
+      "type": "step",
+      "name": "Collect permitted datasets",
+      "summary": "Collects datasets permitted to the user, its agents, tenants and roles, deduplicated for the active tenant.",
+      "tags": [
+        "resolution"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/users/permissions/methods/get_all_user_permission_datasets.py",
+      "lineRange": [
+        11,
+        55
+      ]
+    },
+    {
+      "id": "step:share-dataset:bind-dataset-context",
+      "type": "step",
+      "name": "Bind dataset database context",
+      "summary": "Binds the per-dataset graph and vector databases to the current task so datasets stay isolated.",
+      "tags": [
+        "isolation",
+        "contextvars"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/context_global_variables.py",
+      "lineRange": [
+        474,
+        557
+      ]
+    },
+    {
+      "id": "flow:manage-tenants-roles",
+      "type": "flow",
+      "name": "Manage Tenants and Roles",
+      "summary": "Creates tenants and roles, adds users to tenants and roles and selects the caller's active tenant.",
+      "tags": [
+        "tenants",
+        "roles",
+        "multi-tenancy"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/permissions/tenants",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:manage-tenants-roles:create-tenant",
+      "type": "step",
+      "name": "Create tenant",
+      "summary": "Creates the Tenant row with the user as owner, adds the membership and optionally activates it.",
+      "tags": [
+        "tenant"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/tenants/methods/create_tenant.py",
+      "lineRange": [
+        13,
+        57
+      ]
+    },
+    {
+      "id": "step:manage-tenants-roles:add-user-to-tenant",
+      "type": "step",
+      "name": "Add user to tenant",
+      "summary": "Authorizes the requester, inserts the membership and optionally updates the active tenant.",
+      "tags": [
+        "membership"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/tenants/methods/add_user_to_tenant.py",
+      "lineRange": [
+        17,
+        72
+      ]
+    },
+    {
+      "id": "step:manage-tenants-roles:create-role",
+      "type": "step",
+      "name": "Create role",
+      "summary": "Checks user-management permission in the active tenant and inserts a new Role.",
+      "tags": [
+        "role"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/roles/methods/create_role.py",
+      "lineRange": [
+        14,
+        53
+      ]
+    },
+    {
+      "id": "step:manage-tenants-roles:add-user-to-role",
+      "type": "step",
+      "name": "Add user to role",
+      "summary": "Inserts the UserRole row only if the user is a member of the role's tenant.",
+      "tags": [
+        "role",
+        "membership"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/users/roles/methods/add_user_to_role.py",
+      "lineRange": [
+        27,
+        111
+      ]
+    },
+    {
+      "id": "flow:provision-agent",
+      "type": "flow",
+      "name": "Provision an Agent Sub-User",
+      "summary": "Creates an agent sub-user under a human user with an optional API key and registers its memory connection so its sessions and datasets are attributed.",
+      "tags": [
+        "agents",
+        "sub-users",
+        "connections"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/agents/create",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:provision-agent:create-agent",
+      "type": "step",
+      "name": "Create agent sub-user",
+      "summary": "Creates the agent under a non-agent parent, copies its tenant and disables password login.",
+      "tags": [
+        "agent"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/agents/create_agent.py",
+      "lineRange": [
+        10,
+        45
+      ]
+    },
+    {
+      "id": "step:provision-agent:issue-agent-key",
+      "type": "step",
+      "name": "Issue agent API key",
+      "summary": "Persists a fresh API key for the agent within the per-user limit.",
+      "tags": [
+        "api-key"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/users/api_key/create_api_key.py",
+      "lineRange": [
+        44,
+        64
+      ]
+    },
+    {
+      "id": "step:provision-agent:register-connection",
+      "type": "step",
+      "name": "Register agent connection",
+      "summary": "Creates or refreshes the agent connection in the in-memory registry and persists it.",
+      "tags": [
+        "registry"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/agents/registry.py",
+      "lineRange": [
+        132,
+        191
+      ]
+    },
+    {
+      "id": "step:provision-agent:derive-memory-mode",
+      "type": "step",
+      "name": "Derive memory mode",
+      "summary": "Derives session, cognee, hybrid or none memory mode from session and dataset usage.",
+      "tags": [
+        "classification"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/agents/registry.py",
+      "lineRange": [
+        41,
+        53
+      ]
+    },
+    {
+      "id": "domain:dataset-lifecycle",
+      "type": "domain",
+      "name": "Dataset Lifecycle, Deletion & Cloud Portability",
+      "summary": "Removes and moves memory: forget() deletes a data item, a dataset, only derived graph/vector memory or everything a user owns, invalidating sessions that quoted deleted content. serve(), push() and sync() connect a local SDK to Cognee Cloud, export datasets as COGX archives and keep local and cloud datasets in step.",
+      "tags": [
+        "deletion",
+        "forget",
+        "cloud",
+        "export"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": [
+          "Dataset",
+          "Data",
+          "DeletedGraphElements",
+          "Deletion receipt",
+          "GraphSnapshot",
+          "COGX archive",
+          "CloudClient",
+          "CloudCredentials",
+          "Sync operation"
+        ],
+        "businessRules": [
+          "Deletes run under the dataset lock and require delete permission",
+          "Memory-only forget keeps raw data records and resets their pipeline status",
+          "Graph elements shared with other data items or created by legacy runs are not deleted",
+          "Sessions whose answers used deleted graph elements are invalidated",
+          "Cloud credentials are stored with restrictive file permissions",
+          "push() fails if the remote ingested the archive as a plain file instead of a migration import",
+          "Sync is idempotent and diffs MD5 content hashes per dataset"
+        ],
+        "crossDomainInteractions": [
+          "Checks delete permission through Identity & Access",
+          "Removes graph, vector and relational artifacts produced by Knowledge Ingestion",
+          "Invalidates contaminated sessions in Session Memory & Self-Improvement",
+          "Routes remember/recall/improve/forget to a remote instance once serve() connects",
+          "Deletes uninstalled connectors' data for Source Integrations"
+        ]
+      }
+    },
+    {
+      "id": "flow:forget-data-item",
+      "type": "flow",
+      "name": "Forget a Data Item",
+      "summary": "Deletes one document from a dataset, including its graph nodes, edges and vectors, and invalidates sessions that used them.",
+      "tags": [
+        "forget",
+        "deletion",
+        "data-item"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.forget(data_id=..., dataset=...) / POST /api/v1/forget",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:forget-data-item:route-forget",
+      "type": "step",
+      "name": "Validate and route forget",
+      "summary": "Validates arguments, forwards to the remote client in serve mode, records the operation and takes the dataset lock.",
+      "tags": [
+        "routing",
+        "locking"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/forget/forget.py",
+      "lineRange": [
+        36,
+        256
+      ]
+    },
+    {
+      "id": "step:forget-data-item:resolve-deletable-dataset",
+      "type": "step",
+      "name": "Resolve deletable dataset",
+      "summary": "Resolves a dataset name or id the user is authorized to delete.",
+      "tags": [
+        "authorization"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/forget/forget.py",
+      "lineRange": [
+        668,
+        686
+      ]
+    },
+    {
+      "id": "step:forget-data-item:delete-data",
+      "type": "step",
+      "name": "Delete data and build receipt",
+      "summary": "datasets.delete_data removes the Data row, its graph footprint and returns a deletion receipt.",
+      "tags": [
+        "relational",
+        "receipt"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/datasets/datasets.py",
+      "lineRange": [
+        464,
+        645
+      ]
+    },
+    {
+      "id": "step:forget-data-item:collect-graph-footprint",
+      "type": "step",
+      "name": "Collect item graph footprint",
+      "summary": "Authorizes and collects one data item's graph/vector artifacts via graph provenance or relational lookups.",
+      "tags": [
+        "provenance"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/graph/methods/delete_data_nodes_and_edges.py",
+      "lineRange": [
+        33,
+        135
+      ]
+    },
+    {
+      "id": "step:forget-data-item:delete-from-stores",
+      "type": "step",
+      "name": "Delete from graph and vector stores",
+      "summary": "Removes non-legacy nodes and edges, refreshes edge vectors, detags NodeSets and marks ledger rows deleted.",
+      "tags": [
+        "graph",
+        "vector"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/graph/methods/delete_from_graph_and_vector.py",
+      "lineRange": [
+        26,
+        175
+      ]
+    },
+    {
+      "id": "step:forget-data-item:invalidate-sessions",
+      "type": "step",
+      "name": "Invalidate contaminated sessions",
+      "summary": "Removes session entries whose used graph elements intersect the deleted item's elements.",
+      "tags": [
+        "sessions",
+        "invalidation"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/session_lifecycle/invalidate_sessions.py",
+      "lineRange": [
+        79,
+        165
+      ]
+    },
+    {
+      "id": "flow:forget-dataset",
+      "type": "flow",
+      "name": "Forget a Dataset or Its Memory",
+      "summary": "Empties or deletes a whole dataset, or removes only its derived graph and vector memory while keeping raw records for re-cognify.",
+      "tags": [
+        "forget",
+        "dataset",
+        "memory-reset"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.forget(dataset=..., memory_only=...) / DELETE /api/v1/datasets",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:forget-dataset:forget-dataset-memory",
+      "type": "step",
+      "name": "Remove dataset memory only",
+      "summary": "Removes graph and vector memory, search routes, edge evidence and session caches while keeping raw data and resetting pipeline status.",
+      "tags": [
+        "memory-only"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/api/v1/forget/forget.py",
+      "lineRange": [
+        426,
+        543
+      ]
+    },
+    {
+      "id": "step:forget-dataset:empty-dataset",
+      "type": "step",
+      "name": "Empty dataset",
+      "summary": "Empties an entire dataset's data, graph nodes and vectors through datasets.empty_dataset.",
+      "tags": [
+        "empty"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/datasets/datasets.py",
+      "lineRange": [
+        419,
+        462
+      ]
+    },
+    {
+      "id": "step:forget-dataset:delete-dataset-graph",
+      "type": "step",
+      "name": "Delete dataset nodes and edges",
+      "summary": "Deletes every node and edge the dataset owns from graph and vector stores.",
+      "tags": [
+        "graph",
+        "vector"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/graph/methods/delete_dataset_nodes_and_edges.py",
+      "lineRange": [
+        24,
+        63
+      ]
+    },
+    {
+      "id": "step:forget-dataset:delete-dataset-record",
+      "type": "step",
+      "name": "Delete dataset and its databases",
+      "summary": "Removes the dataset, its per-dataset databases, routes and orphaned data rows.",
+      "tags": [
+        "relational"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/data/methods/delete_dataset.py",
+      "lineRange": [
+        14,
+        78
+      ]
+    },
+    {
+      "id": "step:forget-dataset:invalidate-dataset-sessions",
+      "type": "step",
+      "name": "Invalidate dataset sessions",
+      "summary": "Deletes every session attributed to the dataset from the session cache.",
+      "tags": [
+        "sessions"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/session_lifecycle/invalidate_sessions.py",
+      "lineRange": [
+        44,
+        76
+      ]
+    },
+    {
+      "id": "flow:connect-to-cloud",
+      "type": "flow",
+      "name": "Connect the SDK to Cognee Cloud",
+      "summary": "serve() resolves a URL and API key from arguments, environment or saved credentials, probes authentication and installs a remote client so memory operations run remotely.",
+      "tags": [
+        "serve",
+        "cloud",
+        "remote"
+      ],
+      "complexity": "simple",
+      "domainMeta": {
+        "entryPoint": "cognee.serve()",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:connect-to-cloud:resolve-connection",
+      "type": "step",
+      "name": "Resolve connection settings",
+      "summary": "Resolves url and api key from arguments, COGNEE_SERVICE_URL/COGNEE_API_KEY or saved credentials.",
+      "tags": [
+        "configuration"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/serve/serve.py",
+      "lineRange": [
+        17,
+        76
+      ]
+    },
+    {
+      "id": "step:connect-to-cloud:probe-and-install-client",
+      "type": "step",
+      "name": "Probe and install remote client",
+      "summary": "Connects to the explicit url, probes authentication and installs the client as the remote client.",
+      "tags": [
+        "authentication"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/serve/serve.py",
+      "lineRange": [
+        79,
+        127
+      ]
+    },
+    {
+      "id": "step:connect-to-cloud:save-credentials",
+      "type": "step",
+      "name": "Save credentials",
+      "summary": "Writes cloud credentials to disk with restrictive permissions.",
+      "tags": [
+        "credentials"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/serve/credentials.py",
+      "lineRange": [
+        47,
+        52
+      ]
+    },
+    {
+      "id": "flow:push-dataset-to-cloud",
+      "type": "flow",
+      "name": "Push a Dataset to Cognee Cloud",
+      "summary": "Exports a local dataset as a COGX archive and uploads it to a Cognee Cloud instance, verifying the remote performed a migration import.",
+      "tags": [
+        "push",
+        "export",
+        "cogx"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "cognee.push()",
+        "entryType": "manual"
+      }
+    },
+    {
+      "id": "step:push-dataset-to-cloud:resolve-cloud-client",
+      "type": "step",
+      "name": "Resolve cloud client",
+      "summary": "Builds or reuses a CloudClient from an explicit url, live serve() client, environment or saved credentials.",
+      "tags": [
+        "client"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/push/push.py",
+      "lineRange": [
+        47,
+        77
+      ]
+    },
+    {
+      "id": "step:push-dataset-to-cloud:export-dataset",
+      "type": "step",
+      "name": "Export dataset",
+      "summary": "Exports the dataset to a GraphSnapshot or COGX file archive, optionally with permissions.",
+      "tags": [
+        "export"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/export/export.py",
+      "lineRange": [
+        49,
+        106
+      ]
+    },
+    {
+      "id": "step:push-dataset-to-cloud:upload-archive",
+      "type": "step",
+      "name": "Upload archive",
+      "summary": "Packs the archive, uploads it with the chosen import mode and returns a PushResult.",
+      "tags": [
+        "upload"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/push/push.py",
+      "lineRange": [
+        97,
+        194
+      ]
+    },
+    {
+      "id": "step:push-dataset-to-cloud:verify-migration-import",
+      "type": "step",
+      "name": "Verify migration import",
+      "summary": "Ensures the remote response contains a migration_import item.",
+      "tags": [
+        "verification"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/push/push.py",
+      "lineRange": [
+        80,
+        94
+      ]
+    },
+    {
+      "id": "flow:sync-with-cloud",
+      "type": "flow",
+      "name": "Sync Local Datasets with Cognee Cloud",
+      "summary": "Background two-way sync that diffs file hashes per dataset, uploads and downloads missing files, prunes the cloud dataset and triggers remote cognify.",
+      "tags": [
+        "sync",
+        "cloud",
+        "background"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "cognee.sync() / POST /api/v1/sync",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:sync-with-cloud:start-sync-operation",
+      "type": "step",
+      "name": "Start sync operation",
+      "summary": "Validates datasets, creates a sync operation record and launches the background sync.",
+      "tags": [
+        "operation"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/sync/sync.py",
+      "lineRange": [
+        104,
+        172
+      ]
+    },
+    {
+      "id": "step:sync-with-cloud:diff-hashes",
+      "type": "step",
+      "name": "Diff file hashes",
+      "summary": "Calls the cloud API to find which file hashes are missing remotely and locally.",
+      "tags": [
+        "diff"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/sync/sync.py",
+      "lineRange": [
+        589,
+        632
+      ]
+    },
+    {
+      "id": "step:sync-with-cloud:upload-missing",
+      "type": "step",
+      "name": "Upload missing files",
+      "summary": "Uploads local files missing on the cloud via multipart HTTP.",
+      "tags": [
+        "upload"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/sync/sync.py",
+      "lineRange": [
+        752,
+        825
+      ]
+    },
+    {
+      "id": "step:sync-with-cloud:download-missing",
+      "type": "step",
+      "name": "Download missing files",
+      "summary": "Downloads files present only on the cloud and ingests them locally.",
+      "tags": [
+        "download",
+        "ingestion"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/api/v1/sync/sync.py",
+      "lineRange": [
+        635,
+        704
+      ]
+    },
+    {
+      "id": "step:sync-with-cloud:prune-cloud",
+      "type": "step",
+      "name": "Prune cloud dataset",
+      "summary": "Asks the cloud to prune a dataset to the local set of file hashes.",
+      "tags": [
+        "prune"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/sync/sync.py",
+      "lineRange": [
+        828,
+        865
+      ]
+    },
+    {
+      "id": "step:sync-with-cloud:trigger-remote-cognify",
+      "type": "step",
+      "name": "Trigger remote cognify",
+      "summary": "Starts cognify processing on the synchronized datasets in the cloud.",
+      "tags": [
+        "cognify",
+        "remote"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/sync/sync.py",
+      "lineRange": [
+        868,
+        915
+      ]
+    },
+    {
+      "id": "domain:source-integrations",
+      "type": "domain",
+      "name": "Source Integrations & Workspace Assistants",
+      "summary": "Connects third-party sources (Slack, WhatsApp, Gmail, Google Drive/Calendar, Notion, Linear, GitHub, Dropbox and more) through OAuth or QR pairing, stores encrypted credentials and syncs selected resources into per-account datasets via dlt sources and remember(). In Slack, the @cognee assistant answers, remembers and forgets from scoped workspace memory.",
+      "tags": [
+        "integrations",
+        "connectors",
+        "dlt",
+        "slack",
+        "whatsapp"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entities": [
+          "IntegrationCredential",
+          "OAuthInstallation",
+          "OAuthIntegration adapter",
+          "IntegrationSyncPolicy",
+          "Sync progress",
+          "Slack channel selection",
+          "WhatsApp pairing",
+          "WAHA session",
+          "Chat-day document",
+          "Connector"
+        ],
+        "businessRules": [
+          "OAuth callbacks must carry an HMAC-signed, unexpired state bound to the initiating user",
+          "An external account can be actively connected by only one owner",
+          "Credentials are encrypted with AES-256-GCM under a rotatable keyring",
+          "Only one sync runs per account at a time; a request during a run schedules one rerun",
+          "Paused sync policies hold scheduled, webhook and install-triggered syncs",
+          "Outbound HTTP is refused when ALLOW_HTTP_REQUESTS is false",
+          "Deselected channels, folders or chats are retired from the dataset; excluded messages stay out of memory",
+          "Slack answers read only channels the asking member may see",
+          "WhatsApp is paired by QR code, never OAuth"
+        ],
+        "crossDomainInteractions": [
+          "Feeds synced documents into Knowledge Ingestion via remember() and dlt source manifests",
+          "Answers Slack and Linear questions through Memory Retrieval search",
+          "Records answer ratings as session feedback in Session Memory & Self-Improvement",
+          "Forgets uninstalled workspaces' data through Dataset Lifecycle",
+          "Credentials and plugin agents are owned by principals from Identity & Access"
+        ]
+      }
+    },
+    {
+      "id": "flow:connect-oauth-integration",
+      "type": "flow",
+      "name": "Connect an OAuth Integration",
+      "summary": "Starts a provider OAuth install with a signed state, completes the callback by exchanging the code, and stores the encrypted credential before the first sync.",
+      "tags": [
+        "oauth",
+        "install",
+        "credentials"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/integrations/{provider}/authorize",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:connect-oauth-integration:start-authorization",
+      "type": "step",
+      "name": "Start authorization",
+      "summary": "Builds the provider's authorize URL and a per-install nonce cookie bound to the browser.",
+      "tags": [
+        "oauth"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/api/v1/integrations/routers/get_integrations_router.py",
+      "lineRange": [
+        525,
+        543
+      ]
+    },
+    {
+      "id": "step:connect-oauth-integration:mint-state",
+      "type": "step",
+      "name": "Mint signed OAuth state",
+      "summary": "Mints the CSRF state binding the install to the initiating user and fields.",
+      "tags": [
+        "csrf",
+        "hmac"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/oauth_flow.py",
+      "lineRange": [
+        40,
+        57
+      ]
+    },
+    {
+      "id": "step:connect-oauth-integration:validate-state",
+      "type": "step",
+      "name": "Validate callback state",
+      "summary": "Returns the signed fields for a valid, unexpired state on callback.",
+      "tags": [
+        "validation"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/oauth_flow.py",
+      "lineRange": [
+        60,
+        101
+      ]
+    },
+    {
+      "id": "step:connect-oauth-integration:complete-installation",
+      "type": "step",
+      "name": "Complete installation",
+      "summary": "Exchanges the callback code for tokens and parses the installation.",
+      "tags": [
+        "token-exchange"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/connect.py",
+      "lineRange": [
+        19,
+        68
+      ]
+    },
+    {
+      "id": "step:connect-oauth-integration:upsert-credential",
+      "type": "step",
+      "name": "Store encrypted credential",
+      "summary": "Inserts or replaces the encrypted credential, refusing cross-user takeovers under a per-account lock.",
+      "tags": [
+        "encryption",
+        "persistence"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/integrations/credentials.py",
+      "lineRange": [
+        154,
+        285
+      ]
+    },
+    {
+      "id": "flow:sync-slack-channels",
+      "type": "flow",
+      "name": "Sync Slack Channels",
+      "summary": "Incremental, deletion-aware sync of a workspace's selected Slack channels: decides per-channel verdicts, runs the dlt source with rotating tokens, retires deselected channels and records the outcome.",
+      "tags": [
+        "slack",
+        "sync",
+        "dlt"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "Slack sync worker / sync-now",
+        "entryType": "cron"
+      }
+    },
+    {
+      "id": "step:sync-slack-channels:serialize-account-sync",
+      "type": "step",
+      "name": "Serialize account sync",
+      "summary": "Runs one sync per account at a time, tracking progress and stamping the outcome on the connection.",
+      "tags": [
+        "concurrency"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/ingestion.py",
+      "lineRange": [
+        647,
+        677
+      ]
+    },
+    {
+      "id": "step:sync-slack-channels:sort-channels",
+      "type": "step",
+      "name": "Decide channel verdicts",
+      "summary": "Splits selected channels into synced, kept archived and retired according to Slack's authorization verdicts.",
+      "tags": [
+        "authorization",
+        "channels"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/slack/sync.py",
+      "lineRange": [
+        226,
+        294
+      ]
+    },
+    {
+      "id": "step:sync-slack-channels:sync-channels",
+      "type": "step",
+      "name": "Run channel sync",
+      "summary": "Builds token-refreshing services, runs the dlt source per scope, retires channels and clears read thread marks.",
+      "tags": [
+        "dlt",
+        "tokens"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/integrations/slack/sync.py",
+      "lineRange": [
+        356,
+        441
+      ]
+    },
+    {
+      "id": "step:sync-slack-channels:ingest-scopes",
+      "type": "step",
+      "name": "Ingest scopes via remember",
+      "summary": "Ingests one dlt source per scope into the connection's dataset through remember() and returns kept tables.",
+      "tags": [
+        "ingestion",
+        "remember"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/integrations/ingestion.py",
+      "lineRange": [
+        463,
+        536
+      ]
+    },
+    {
+      "id": "step:sync-slack-channels:record-sync-result",
+      "type": "step",
+      "name": "Record sync result",
+      "summary": "Stamps when the connection last synced, its outcome, counts and errors.",
+      "tags": [
+        "status"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/credentials.py",
+      "lineRange": [
+        538,
+        641
+      ]
+    },
+    {
+      "id": "flow:pair-and-sync-whatsapp",
+      "type": "flow",
+      "name": "Pair and Sync a WhatsApp Account",
+      "summary": "Pairs a WhatsApp account as a linked device of a WAHA session by QR code, stores the connection and syncs chats as chat-day documents, honoring excluded chats and messages.",
+      "tags": [
+        "whatsapp",
+        "waha",
+        "pairing",
+        "sync"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/whatsapp/pairing",
+        "entryType": "http"
+      }
+    },
+    {
+      "id": "step:pair-and-sync-whatsapp:start-pairing",
+      "type": "step",
+      "name": "Start pairing",
+      "summary": "Creates a WAHA session for the user after prechecks and returns a signed pairing token.",
+      "tags": [
+        "pairing",
+        "qr"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/whatsapp/pairing.py",
+      "lineRange": [
+        102,
+        124
+      ]
+    },
+    {
+      "id": "step:pair-and-sync-whatsapp:poll-pairing-status",
+      "type": "step",
+      "name": "Poll pairing status",
+      "summary": "Reports the pairing state and QR code and completes the pairing once the session works.",
+      "tags": [
+        "polling"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/whatsapp/pairing.py",
+      "lineRange": [
+        127,
+        139
+      ]
+    },
+    {
+      "id": "step:pair-and-sync-whatsapp:complete-pairing",
+      "type": "step",
+      "name": "Complete pairing",
+      "summary": "Stores the paired session as a connection credential, removes any previous session and starts the first sync.",
+      "tags": [
+        "credentials"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/whatsapp/pairing.py",
+      "lineRange": [
+        156,
+        192
+      ]
+    },
+    {
+      "id": "step:pair-and-sync-whatsapp:set-excluded-chats",
+      "type": "step",
+      "name": "Set excluded chats",
+      "summary": "Stores the excluded chat set under the connection lock and starts a sync when it changed.",
+      "tags": [
+        "exclusions"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/whatsapp/chats.py",
+      "lineRange": [
+        59,
+        76
+      ]
+    },
+    {
+      "id": "step:pair-and-sync-whatsapp:run-whatsapp-source",
+      "type": "step",
+      "name": "Run whatsapp_source pass",
+      "summary": "Runs the dlt pass with exclusions, clears read marks and continues cut-short passes.",
+      "tags": [
+        "dlt"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/integrations/whatsapp/sync.py",
+      "lineRange": [
+        171,
+        219
+      ]
+    },
+    {
+      "id": "step:pair-and-sync-whatsapp:merge-chat-days",
+      "type": "step",
+      "name": "Merge chat-day documents",
+      "summary": "Walks chats newest first, merges new messages by id per chat-day and flushes changed day documents.",
+      "tags": [
+        "dlt-source",
+        "merge"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/tasks/ingestion/connectors/whatsapp.py",
+      "lineRange": [
+        886,
+        987
+      ]
+    },
+    {
+      "id": "flow:scheduled-connector-sync",
+      "type": "flow",
+      "name": "Run Scheduled Connector Syncs",
+      "summary": "Opt-in scheduler that ticks every minute, atomically claims due sync-policy slots across processes and starts each covered connection's sync.",
+      "tags": [
+        "scheduler",
+        "sync-policy",
+        "cron"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "INTEGRATIONS_SYNC_SCHEDULER_ENABLED worker tick",
+        "entryType": "cron"
+      }
+    },
+    {
+      "id": "step:scheduled-connector-sync:tick-scheduler",
+      "type": "step",
+      "name": "Tick scheduler loop",
+      "summary": "Ticks every minute and starts due syncs until stopped.",
+      "tags": [
+        "loop"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/scheduled_sync.py",
+      "lineRange": [
+        71,
+        90
+      ]
+    },
+    {
+      "id": "step:scheduled-connector-sync:claim-due-slot",
+      "type": "step",
+      "name": "Claim due slot",
+      "summary": "Atomically advances a due policy row to its next slot so only one process claims it.",
+      "tags": [
+        "atomic",
+        "policy"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/sync_policy/tick.py",
+      "lineRange": [
+        31,
+        51
+      ]
+    },
+    {
+      "id": "step:scheduled-connector-sync:run-due-syncs",
+      "type": "step",
+      "name": "Start covered connections",
+      "summary": "Claims every due slot and hands each covered connection to the start callback.",
+      "tags": [
+        "dispatch"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/sync_policy/tick.py",
+      "lineRange": [
+        88,
+        134
+      ]
+    },
+    {
+      "id": "step:scheduled-connector-sync:start-connection-sync",
+      "type": "step",
+      "name": "Start connection sync",
+      "summary": "Loads the connection and runs its registered integration's sync_now when still active.",
+      "tags": [
+        "sync"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/scheduled_sync.py",
+      "lineRange": [
+        42,
+        57
+      ]
+    },
+    {
+      "id": "flow:slack-cognee-mention",
+      "type": "flow",
+      "name": "Answer an @cognee Mention in Slack",
+      "summary": "Handles signature-verified Slack events: routes @cognee mentions and DMs to help, status, remember, forget or ask, answers from channel-scoped memory with cited sources and records answers for rating.",
+      "tags": [
+        "slack",
+        "assistant",
+        "qa"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "POST /api/v1/slack/events",
+        "entryType": "event"
+      }
+    },
+    {
+      "id": "step:slack-cognee-mention:dispatch-slack-event",
+      "type": "step",
+      "name": "Dispatch Slack event",
+      "summary": "Dispatches verified Events API payloads: uninstall, Home tab, @cognee mentions and edited or deleted messages.",
+      "tags": [
+        "events"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/slack/handle_slack_event.py",
+      "lineRange": [
+        61,
+        116
+      ]
+    },
+    {
+      "id": "step:slack-cognee-mention:route-mention-command",
+      "type": "step",
+      "name": "Route mention command",
+      "summary": "Checks the workspace and channel allowlist, resolves the owning user and routes help, link, status, remember, forget or ask.",
+      "tags": [
+        "routing"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/slack/handle_cognee_mention.py",
+      "lineRange": [
+        281,
+        366
+      ]
+    },
+    {
+      "id": "step:slack-cognee-mention:scope-channels",
+      "type": "step",
+      "name": "Scope readable channels",
+      "summary": "Determines which synced channels everyone in the channel may read for this answer.",
+      "tags": [
+        "authorization",
+        "scope"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/slack/channel_membership.py",
+      "lineRange": [
+        40,
+        72
+      ]
+    },
+    {
+      "id": "step:slack-cognee-mention:search-and-answer",
+      "type": "step",
+      "name": "Search memory and answer",
+      "summary": "Searches the workspace dataset within scope and builds the answer.",
+      "tags": [
+        "search"
+      ],
+      "complexity": "complex",
+      "filePath": "cognee/modules/integrations/slack/handle_cognee_mention.py",
+      "lineRange": [
+        375,
+        490
+      ]
+    },
+    {
+      "id": "step:slack-cognee-mention:format-answer",
+      "type": "step",
+      "name": "Format Block Kit answer",
+      "summary": "Renders the answer as Slack mrkdwn blocks with numbered cited sources.",
+      "tags": [
+        "formatting"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/modules/integrations/slack/handle_cognee_ask.py",
+      "lineRange": [
+        284,
+        319
+      ]
+    },
+    {
+      "id": "step:slack-cognee-mention:record-answer",
+      "type": "step",
+      "name": "Record answer for rating",
+      "summary": "Records the posted answer as session Q&A so 👍/👎 ratings can adjust feedback weights.",
+      "tags": [
+        "feedback",
+        "session"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/modules/integrations/slack/handle_cognee_ask.py",
+      "lineRange": [
+        350,
+        373
+      ]
+    },
+    {
+      "id": "domain:evaluation-benchmarking",
+      "type": "domain",
+      "name": "Evaluation & Benchmarking",
+      "summary": "Measures memory quality and cost: builds a benchmark corpus into cognee, answers benchmark questions with configurable retrievers, scores answers with DeepEval, direct LLM judges or benchmark-specific metrics, and reports aggregate statistics and dashboards. Includes LoCoMo and BEAM long-memory benchmarks and a token-cost analysis.",
+      "tags": [
+        "evaluation",
+        "benchmarks",
+        "metrics"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entities": [
+          "EvalConfig",
+          "Benchmark adapter",
+          "Corpus",
+          "Question",
+          "Answer",
+          "Metric",
+          "EvalResult",
+          "Run manifest",
+          "ChunkMeasurement"
+        ],
+        "businessRules": [
+          "Each LoCoMo conversation is ingested and answered in an isolated child process with its own data roots",
+          "Out-of-scope questions are excluded from aggregated metrics",
+          "Aggregate metrics report bootstrap confidence intervals",
+          "Token-usage analysis is the only part that calls the LLM to measure real token costs on sampled chunks"
+        ],
+        "crossDomainInteractions": [
+          "Ingests corpora through Knowledge Ingestion (cognify task getters, remember)",
+          "Answers questions through Memory Retrieval retrievers",
+          "Distills benchmark sessions through Session Memory & Self-Improvement (BEAM)"
+        ]
+      }
+    },
+    {
+      "id": "flow:run-eval-harness",
+      "type": "flow",
+      "name": "Run the Eval Harness",
+      "summary": "One-command eval pipeline: build the corpus, answer questions, evaluate answers, compute metric statistics and render a dashboard.",
+      "tags": [
+        "eval",
+        "pipeline",
+        "cli"
+      ],
+      "complexity": "moderate",
+      "domainMeta": {
+        "entryPoint": "cognee eval / python -m cognee.eval_framework",
+        "entryType": "cli"
+      }
+    },
+    {
+      "id": "step:run-eval-harness:resolve-run-paths",
+      "type": "step",
+      "name": "Resolve run artifacts",
+      "summary": "Resolves artifact paths under a per-run directory when configured.",
+      "tags": [
+        "configuration"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/eval_framework/runner.py",
+      "lineRange": [
+        71,
+        99
+      ]
+    },
+    {
+      "id": "step:run-eval-harness:build-corpus",
+      "type": "step",
+      "name": "Build benchmark corpus",
+      "summary": "Loads a benchmark corpus via its adapter, ingests it with the chosen task getter and stores the questions.",
+      "tags": [
+        "corpus",
+        "ingestion"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/corpus_builder/run_corpus_builder.py",
+      "lineRange": [
+        35,
+        76
+      ]
+    },
+    {
+      "id": "step:run-eval-harness:answer-questions",
+      "type": "step",
+      "name": "Answer questions",
+      "summary": "Answers benchmark questions with the selected retriever or BEAM router and stores the answers.",
+      "tags": [
+        "qa",
+        "retrievers"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/answer_generation/run_question_answering_module.py",
+      "lineRange": [
+        36,
+        75
+      ]
+    },
+    {
+      "id": "step:run-eval-harness:evaluate-answers",
+      "type": "step",
+      "name": "Evaluate answers",
+      "summary": "Scores answers through the evaluator adapter and persists metrics to JSON and the database.",
+      "tags": [
+        "scoring"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/evaluation/run_evaluation_module.py",
+      "lineRange": [
+        34,
+        58
+      ]
+    },
+    {
+      "id": "step:run-eval-harness:compute-statistics",
+      "type": "step",
+      "name": "Compute metric statistics",
+      "summary": "Computes aggregate metric means with bootstrap confidence intervals.",
+      "tags": [
+        "statistics"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/eval_framework/analysis/metrics_calculator.py",
+      "lineRange": [
+        78,
+        94
+      ]
+    },
+    {
+      "id": "step:run-eval-harness:render-dashboard",
+      "type": "step",
+      "name": "Render dashboard",
+      "summary": "Builds the HTML dashboard with distributions, confidence-interval charts and per-question details.",
+      "tags": [
+        "dashboard",
+        "plotly"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/eval_framework/metrics_dashboard.py",
+      "lineRange": [
+        133,
+        172
+      ]
+    },
+    {
+      "id": "flow:run-locomo-benchmark",
+      "type": "flow",
+      "name": "Run the LoCoMo Benchmark",
+      "summary": "End-to-end LoCoMo orchestration: per-conversation isolated ingest and answer child processes, LLM-judge scoring and cross-run aggregation.",
+      "tags": [
+        "locomo",
+        "benchmark",
+        "long-memory"
+      ],
+      "complexity": "complex",
+      "domainMeta": {
+        "entryPoint": "python -m cognee.eval_framework.locomo.run_locomo_eval",
+        "entryType": "cli"
+      }
+    },
+    {
+      "id": "step:run-locomo-benchmark:write-manifest",
+      "type": "step",
+      "name": "Validate scope and write manifest",
+      "summary": "Validates the evaluation scope and records arguments, conversations and git head in a run manifest.",
+      "tags": [
+        "manifest"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/eval_framework/locomo/run_locomo_eval.py",
+      "lineRange": [
+        207,
+        231
+      ]
+    },
+    {
+      "id": "step:run-locomo-benchmark:run-conversation",
+      "type": "step",
+      "name": "Run conversation in isolation",
+      "summary": "Runs ingestion (unless complete) and answering for one conversation in its own directory.",
+      "tags": [
+        "subprocess",
+        "isolation"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/locomo/run_locomo_eval.py",
+      "lineRange": [
+        265,
+        303
+      ]
+    },
+    {
+      "id": "step:run-locomo-benchmark:ingest-conversation",
+      "type": "step",
+      "name": "Ingest conversation",
+      "summary": "Builds overview and dated window documents and runs remember() plus an optional global context index.",
+      "tags": [
+        "ingestion",
+        "remember"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/locomo/ingest.py",
+      "lineRange": [
+        110,
+        266
+      ]
+    },
+    {
+      "id": "step:run-locomo-benchmark:answer-conversation",
+      "type": "step",
+      "name": "Answer and judge questions",
+      "summary": "Runs the retriever sweep over in-scope questions and writes the answer report.",
+      "tags": [
+        "qa",
+        "llm-judge"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/locomo/answer.py",
+      "lineRange": [
+        109,
+        204
+      ]
+    },
+    {
+      "id": "step:run-locomo-benchmark:aggregate-locomo",
+      "type": "step",
+      "name": "Aggregate results",
+      "summary": "Computes per-retriever accuracy with bootstrap CIs and writes JSON and Markdown summaries.",
+      "tags": [
+        "aggregation"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/locomo/aggregate.py",
+      "lineRange": [
+        218,
+        225
+      ]
+    },
+    {
+      "id": "flow:analyze-token-cost",
+      "type": "flow",
+      "name": "Analyze Memory Token Cost",
+      "summary": "Estimates the token cost of cognee memory versus full-context prompting by measuring real summary and graph-extraction calls on sampled chunks.",
+      "tags": [
+        "token-usage",
+        "cost-model"
+      ],
+      "complexity": "simple",
+      "domainMeta": {
+        "entryPoint": "python -m cognee.eval_framework.token_usage_analysis.analyze",
+        "entryType": "cli"
+      }
+    },
+    {
+      "id": "step:analyze-token-cost:sample-chunks",
+      "type": "step",
+      "name": "Sample corpus chunks",
+      "summary": "Chunks the input with cognee's TextChunker and deterministically samples a fixed number of chunks.",
+      "tags": [
+        "sampling",
+        "chunking"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/eval_framework/token_usage_analysis/corpus.py",
+      "lineRange": [
+        47,
+        51
+      ]
+    },
+    {
+      "id": "step:analyze-token-cost:measure-chunk",
+      "type": "step",
+      "name": "Measure chunk token usage",
+      "summary": "Runs summary and graph-extraction calls on a chunk and records real prompt/completion tokens.",
+      "tags": [
+        "llm",
+        "measurement"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/token_usage_analysis/measure.py",
+      "lineRange": [
+        46,
+        61
+      ]
+    },
+    {
+      "id": "step:analyze-token-cost:compare-cost-strategies",
+      "type": "step",
+      "name": "Compare cost strategies",
+      "summary": "Averages measurements, sizes the corpus and compares full-context and cognee query-cost strategies.",
+      "tags": [
+        "cost-model"
+      ],
+      "complexity": "moderate",
+      "filePath": "cognee/eval_framework/token_usage_analysis/report.py",
+      "lineRange": [
+        27,
+        50
+      ]
+    },
+    {
+      "id": "step:analyze-token-cost:write-report",
+      "type": "step",
+      "name": "Write cost report",
+      "summary": "Writes the JSON report and optional plots.",
+      "tags": [
+        "report"
+      ],
+      "complexity": "simple",
+      "filePath": "cognee/eval_framework/token_usage_analysis/analyze.py",
+      "lineRange": [
+        33,
+        41
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "flow:remember-data",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:remember-data",
+      "target": "step:remember-data:validate-and-route-input",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:remember-data",
+      "target": "step:remember-data:resolve-user-and-datasets",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:remember-data",
+      "target": "step:remember-data:materialize-inline-skills",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:remember-data",
+      "target": "step:remember-data:run-add-and-cognify",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:remember-data",
+      "target": "step:remember-data:schedule-auto-improve",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:remember-data",
+      "target": "step:remember-data:return-remember-result",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "flow:ingest-data-with-add",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:resolve-data-directories",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.14
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:authorize-target-dataset",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.29
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:save-item-to-storage",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.43
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:convert-with-loader",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.57
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:classify-and-identify",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.71
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:write-data-rows",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.86
+    },
+    {
+      "source": "flow:ingest-data-with-add",
+      "target": "step:ingest-data-with-add:execute-pipeline",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "flow:cognify-knowledge-graph",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:resolve-config-and-route",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.14
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:classify-documents",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.29
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:chunk-documents",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.43
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:extract-graph",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.57
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:resolve-ontology-and-integrate",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.71
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:summarize-chunks",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.86
+    },
+    {
+      "source": "flow:cognify-knowledge-graph",
+      "target": "step:cognify-knowledge-graph:store-and-index-datapoints",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "flow:build-code-graph",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:build-code-graph",
+      "target": "step:build-code-graph:resolve-repo-source",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:build-code-graph",
+      "target": "step:build-code-graph:build-repo-manifest",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:build-code-graph",
+      "target": "step:build-code-graph:add-code-repository",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:build-code-graph",
+      "target": "step:build-code-graph:run-enola",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:build-code-graph",
+      "target": "step:build-code-graph:map-facts-to-datapoints",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:build-code-graph",
+      "target": "step:build-code-graph:load-code-graph",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "flow:update-document",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:update-document",
+      "target": "step:update-document:decide-update-path",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:update-document",
+      "target": "step:update-document:stage-new-content",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:update-document",
+      "target": "step:update-document:plan-chunk-diff",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:update-document",
+      "target": "step:update-document:validate-reassembly",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:update-document",
+      "target": "step:update-document:extract-fresh-chunks",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:update-document",
+      "target": "step:update-document:write-and-publish",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "flow:recall-memory",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:recall-memory",
+      "target": "step:recall-memory:normalize-scope",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:recall-memory",
+      "target": "step:recall-memory:search-session-qa",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:recall-memory",
+      "target": "step:recall-memory:search-agent-traces",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:recall-memory",
+      "target": "step:recall-memory:route-query",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:recall-memory",
+      "target": "step:recall-memory:run-graph-search",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:recall-memory",
+      "target": "step:recall-memory:record-operation",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "flow:search-by-type",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:search-by-type",
+      "target": "step:search-by-type:validate-and-resolve-user",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:search-by-type",
+      "target": "step:search-by-type:authorize-datasets",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:search-by-type",
+      "target": "step:search-by-type:search-each-dataset",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:search-by-type",
+      "target": "step:search-by-type:select-retriever",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:search-by-type",
+      "target": "step:search-by-type:produce-retriever-output",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:search-by-type",
+      "target": "step:search-by-type:log-search-history",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "flow:graph-completion-answer",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:graph-completion-answer",
+      "target": "step:graph-completion-answer:vector-search-nodes-edges",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:graph-completion-answer",
+      "target": "step:graph-completion-answer:project-memory-fragment",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:graph-completion-answer",
+      "target": "step:graph-completion-answer:rank-triplets",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:graph-completion-answer",
+      "target": "step:graph-completion-answer:render-and-complete",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "flow:openai-compatible-responses",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:openai-compatible-responses",
+      "target": "step:openai-compatible-responses:forward-to-llm",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:openai-compatible-responses",
+      "target": "step:openai-compatible-responses:dispatch-tool-call",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:openai-compatible-responses",
+      "target": "step:openai-compatible-responses:handle-search-call",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:openai-compatible-responses",
+      "target": "step:openai-compatible-responses:handle-cognify-call",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:session-memory-improvement",
+      "target": "flow:capture-session-entry",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:capture-session-entry",
+      "target": "step:capture-session-entry:dispatch-entry",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:capture-session-entry",
+      "target": "step:capture-session-entry:resolve-entry-dataset",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:capture-session-entry",
+      "target": "step:capture-session-entry:bind-session",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:capture-session-entry",
+      "target": "step:capture-session-entry:store-in-session-manager",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:capture-session-entry",
+      "target": "step:capture-session-entry:decide-auto-improve",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:session-memory-improvement",
+      "target": "flow:session-aware-completion",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:session-aware-completion",
+      "target": "step:session-aware-completion:choose-runner",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:session-aware-completion",
+      "target": "step:session-aware-completion:prepare-turn",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:session-aware-completion",
+      "target": "step:session-aware-completion:select-history",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:session-aware-completion",
+      "target": "step:session-aware-completion:build-session-prompt",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:session-aware-completion",
+      "target": "step:session-aware-completion:generate-answer",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:session-aware-completion",
+      "target": "step:session-aware-completion:commit-turn",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:session-memory-improvement",
+      "target": "flow:run-improve-loop",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:resolve-improve-inputs",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.12
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:acquire-locks",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:apply-feedback-weights",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.38
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:persist-session-qa",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:persist-agent-traces",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.62
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:distill-sessions-stage",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:build-global-context-index",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.88
+    },
+    {
+      "source": "flow:run-improve-loop",
+      "target": "step:run-improve-loop:aggregate-improve-result",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:session-memory-improvement",
+      "target": "flow:distill-session-lessons",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:distill-session-lessons",
+      "target": "step:distill-session-lessons:resolve-distillation-scope",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:distill-session-lessons",
+      "target": "step:distill-session-lessons:load-distillable-entries",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:distill-session-lessons",
+      "target": "step:distill-session-lessons:propose-lessons",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:distill-session-lessons",
+      "target": "step:distill-session-lessons:accept-lessons",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:distill-session-lessons",
+      "target": "step:distill-session-lessons:publish-lessons",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:distill-session-lessons",
+      "target": "step:distill-session-lessons:advance-watermark",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:identity-access-control",
+      "target": "flow:authenticate-caller",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:authenticate-caller",
+      "target": "step:authenticate-caller:login-endpoint",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:authenticate-caller",
+      "target": "step:authenticate-caller:verify-credentials",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:authenticate-caller",
+      "target": "step:authenticate-caller:issue-password-bound-jwt",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:authenticate-caller",
+      "target": "step:authenticate-caller:create-api-key",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:authenticate-caller",
+      "target": "step:authenticate-caller:resolve-authenticated-user",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:identity-access-control",
+      "target": "flow:share-dataset",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:share-dataset",
+      "target": "step:share-dataset:grant-endpoint",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:share-dataset",
+      "target": "step:share-dataset:check-owner-can-share",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:share-dataset",
+      "target": "step:share-dataset:insert-acl-entry",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:share-dataset",
+      "target": "step:share-dataset:collect-permitted-datasets",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:share-dataset",
+      "target": "step:share-dataset:bind-dataset-context",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:identity-access-control",
+      "target": "flow:manage-tenants-roles",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:manage-tenants-roles",
+      "target": "step:manage-tenants-roles:create-tenant",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:manage-tenants-roles",
+      "target": "step:manage-tenants-roles:add-user-to-tenant",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:manage-tenants-roles",
+      "target": "step:manage-tenants-roles:create-role",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:manage-tenants-roles",
+      "target": "step:manage-tenants-roles:add-user-to-role",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:identity-access-control",
+      "target": "flow:provision-agent",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:provision-agent",
+      "target": "step:provision-agent:create-agent",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:provision-agent",
+      "target": "step:provision-agent:issue-agent-key",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:provision-agent",
+      "target": "step:provision-agent:register-connection",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:provision-agent",
+      "target": "step:provision-agent:derive-memory-mode",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "flow:forget-data-item",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:forget-data-item",
+      "target": "step:forget-data-item:route-forget",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:forget-data-item",
+      "target": "step:forget-data-item:resolve-deletable-dataset",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:forget-data-item",
+      "target": "step:forget-data-item:delete-data",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:forget-data-item",
+      "target": "step:forget-data-item:collect-graph-footprint",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:forget-data-item",
+      "target": "step:forget-data-item:delete-from-stores",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:forget-data-item",
+      "target": "step:forget-data-item:invalidate-sessions",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "flow:forget-dataset",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:forget-dataset",
+      "target": "step:forget-dataset:forget-dataset-memory",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:forget-dataset",
+      "target": "step:forget-dataset:empty-dataset",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:forget-dataset",
+      "target": "step:forget-dataset:delete-dataset-graph",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:forget-dataset",
+      "target": "step:forget-dataset:delete-dataset-record",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:forget-dataset",
+      "target": "step:forget-dataset:invalidate-dataset-sessions",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "flow:connect-to-cloud",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:connect-to-cloud",
+      "target": "step:connect-to-cloud:resolve-connection",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:connect-to-cloud",
+      "target": "step:connect-to-cloud:probe-and-install-client",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:connect-to-cloud",
+      "target": "step:connect-to-cloud:save-credentials",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "flow:push-dataset-to-cloud",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:push-dataset-to-cloud",
+      "target": "step:push-dataset-to-cloud:resolve-cloud-client",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:push-dataset-to-cloud",
+      "target": "step:push-dataset-to-cloud:export-dataset",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:push-dataset-to-cloud",
+      "target": "step:push-dataset-to-cloud:upload-archive",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:push-dataset-to-cloud",
+      "target": "step:push-dataset-to-cloud:verify-migration-import",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "flow:sync-with-cloud",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:sync-with-cloud",
+      "target": "step:sync-with-cloud:start-sync-operation",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:sync-with-cloud",
+      "target": "step:sync-with-cloud:diff-hashes",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:sync-with-cloud",
+      "target": "step:sync-with-cloud:upload-missing",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:sync-with-cloud",
+      "target": "step:sync-with-cloud:download-missing",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:sync-with-cloud",
+      "target": "step:sync-with-cloud:prune-cloud",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:sync-with-cloud",
+      "target": "step:sync-with-cloud:trigger-remote-cognify",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "flow:connect-oauth-integration",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:connect-oauth-integration",
+      "target": "step:connect-oauth-integration:start-authorization",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:connect-oauth-integration",
+      "target": "step:connect-oauth-integration:mint-state",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:connect-oauth-integration",
+      "target": "step:connect-oauth-integration:validate-state",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:connect-oauth-integration",
+      "target": "step:connect-oauth-integration:complete-installation",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:connect-oauth-integration",
+      "target": "step:connect-oauth-integration:upsert-credential",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "flow:sync-slack-channels",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:sync-slack-channels",
+      "target": "step:sync-slack-channels:serialize-account-sync",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:sync-slack-channels",
+      "target": "step:sync-slack-channels:sort-channels",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:sync-slack-channels",
+      "target": "step:sync-slack-channels:sync-channels",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:sync-slack-channels",
+      "target": "step:sync-slack-channels:ingest-scopes",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:sync-slack-channels",
+      "target": "step:sync-slack-channels:record-sync-result",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "flow:pair-and-sync-whatsapp",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:pair-and-sync-whatsapp",
+      "target": "step:pair-and-sync-whatsapp:start-pairing",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:pair-and-sync-whatsapp",
+      "target": "step:pair-and-sync-whatsapp:poll-pairing-status",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:pair-and-sync-whatsapp",
+      "target": "step:pair-and-sync-whatsapp:complete-pairing",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:pair-and-sync-whatsapp",
+      "target": "step:pair-and-sync-whatsapp:set-excluded-chats",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:pair-and-sync-whatsapp",
+      "target": "step:pair-and-sync-whatsapp:run-whatsapp-source",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:pair-and-sync-whatsapp",
+      "target": "step:pair-and-sync-whatsapp:merge-chat-days",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "flow:scheduled-connector-sync",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:scheduled-connector-sync",
+      "target": "step:scheduled-connector-sync:tick-scheduler",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:scheduled-connector-sync",
+      "target": "step:scheduled-connector-sync:claim-due-slot",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:scheduled-connector-sync",
+      "target": "step:scheduled-connector-sync:run-due-syncs",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:scheduled-connector-sync",
+      "target": "step:scheduled-connector-sync:start-connection-sync",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "flow:slack-cognee-mention",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:slack-cognee-mention",
+      "target": "step:slack-cognee-mention:dispatch-slack-event",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:slack-cognee-mention",
+      "target": "step:slack-cognee-mention:route-mention-command",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:slack-cognee-mention",
+      "target": "step:slack-cognee-mention:scope-channels",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:slack-cognee-mention",
+      "target": "step:slack-cognee-mention:search-and-answer",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:slack-cognee-mention",
+      "target": "step:slack-cognee-mention:format-answer",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:slack-cognee-mention",
+      "target": "step:slack-cognee-mention:record-answer",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:evaluation-benchmarking",
+      "target": "flow:run-eval-harness",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:run-eval-harness",
+      "target": "step:run-eval-harness:resolve-run-paths",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.17
+    },
+    {
+      "source": "flow:run-eval-harness",
+      "target": "step:run-eval-harness:build-corpus",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.33
+    },
+    {
+      "source": "flow:run-eval-harness",
+      "target": "step:run-eval-harness:answer-questions",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:run-eval-harness",
+      "target": "step:run-eval-harness:evaluate-answers",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.67
+    },
+    {
+      "source": "flow:run-eval-harness",
+      "target": "step:run-eval-harness:compute-statistics",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.83
+    },
+    {
+      "source": "flow:run-eval-harness",
+      "target": "step:run-eval-harness:render-dashboard",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:evaluation-benchmarking",
+      "target": "flow:run-locomo-benchmark",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:run-locomo-benchmark",
+      "target": "step:run-locomo-benchmark:write-manifest",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.2
+    },
+    {
+      "source": "flow:run-locomo-benchmark",
+      "target": "step:run-locomo-benchmark:run-conversation",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.4
+    },
+    {
+      "source": "flow:run-locomo-benchmark",
+      "target": "step:run-locomo-benchmark:ingest-conversation",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "flow:run-locomo-benchmark",
+      "target": "step:run-locomo-benchmark:answer-conversation",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "flow:run-locomo-benchmark",
+      "target": "step:run-locomo-benchmark:aggregate-locomo",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:evaluation-benchmarking",
+      "target": "flow:analyze-token-cost",
+      "type": "contains_flow",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "flow:analyze-token-cost",
+      "target": "step:analyze-token-cost:sample-chunks",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.25
+    },
+    {
+      "source": "flow:analyze-token-cost",
+      "target": "step:analyze-token-cost:measure-chunk",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "flow:analyze-token-cost",
+      "target": "step:analyze-token-cost:compare-cost-strategies",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 0.75
+    },
+    {
+      "source": "flow:analyze-token-cost",
+      "target": "step:analyze-token-cost:write-report",
+      "type": "flow_step",
+      "direction": "forward",
+      "weight": 1.0
+    },
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "domain:identity-access-control",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Every write resolves and authorizes target datasets (resolve_authorized_user_datasets, get_authorized_existing_datasets) and binds the dataset's databases.",
+      "weight": 0.8
+    },
+    {
+      "source": "domain:knowledge-ingestion",
+      "target": "domain:session-memory-improvement",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "remember() with session_id dispatches typed entries to the SessionManager and schedules automatic improve().",
+      "weight": 0.7
+    },
+    {
+      "source": "domain:session-memory-improvement",
+      "target": "domain:knowledge-ingestion",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "improve() stages and session distillation cognify session QA, agent traces and lessons into the permanent graph.",
+      "weight": 0.7
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "domain:identity-access-control",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "search/recall authorize readable datasets and run each in its own database context.",
+      "weight": 0.8
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "domain:knowledge-ingestion",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Retrievers read the graph and vector indexes that cognify and add_data_points produce.",
+      "weight": 0.8
+    },
+    {
+      "source": "domain:memory-retrieval",
+      "target": "domain:session-memory-improvement",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Session-scoped searches use session-aware completion, session QA keyword search and agent trace lookup.",
+      "weight": 0.7
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "domain:identity-access-control",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "forget() resolves datasets the caller may delete before removing anything.",
+      "weight": 0.6
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "domain:knowledge-ingestion",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Deletion removes Data rows, graph nodes, edges and vectors produced by ingestion using provenance ledgers; cloud sync ingests downloaded files via ingest_data.",
+      "weight": 0.7
+    },
+    {
+      "source": "domain:dataset-lifecycle",
+      "target": "domain:session-memory-improvement",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Deleting data or datasets invalidates sessions whose answers used the deleted graph elements.",
+      "weight": 0.6
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "domain:knowledge-ingestion",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Connector syncs feed dlt source scopes into per-account datasets through remember(); GitHub syncs remember repositories as code graphs.",
+      "weight": 0.8
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "domain:memory-retrieval",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "The Slack @cognee assistant and Linear agent sessions answer questions with cognee.search over the workspace dataset.",
+      "weight": 0.7
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "domain:session-memory-improvement",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Slack answers are recorded as session QA and member ratings move graph feedback weights.",
+      "weight": 0.5
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "domain:dataset-lifecycle",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Uninstalled Slack workspaces and excluded messages are forgotten from memory.",
+      "weight": 0.5
+    },
+    {
+      "source": "domain:source-integrations",
+      "target": "domain:identity-access-control",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Integration credentials are owned by principals; plugin agent sub-users get provisioned API keys.",
+      "weight": 0.5
+    },
+    {
+      "source": "domain:evaluation-benchmarking",
+      "target": "domain:knowledge-ingestion",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Benchmark corpora are ingested with cognify task getters or remember().",
+      "weight": 0.6
+    },
+    {
+      "source": "domain:evaluation-benchmarking",
+      "target": "domain:memory-retrieval",
+      "type": "cross_domain",
+      "direction": "forward",
+      "description": "Benchmark questions are answered by configurable retrievers and judged.",
+      "weight": 0.7
+    }
+  ],
+  "layers": [],
+  "tour": []
+}

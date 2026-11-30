@@ -43,6 +43,7 @@ _LITELLM_PROVIDER_PREFIX = {
     "gemini": "gemini",
     "mistral": "mistral",
     "bedrock": "bedrock",
+    "xai": "xai",
 }
 
 
@@ -116,7 +117,7 @@ def get_native_client(raise_api_key_error: bool = True) -> NativeLiteLLMAdapter:
         fallback_api_key=llm_config.fallback_api_key or None,
         fallback_endpoint=llm_config.fallback_endpoint or None,
         llm_args=llm_config.llm_args or None,
-        transcription_model=_qualify_model(llm_config.transcription_model, provider),
+        transcription_model=_qualify_model(llm_config.resolved_transcription_model(), provider),
         image_transcribe_model=_qualify_model(llm_config.image_transcribe_model, provider) or None,
         azure_ad_token_provider=azure_ad_token_provider,
     )
