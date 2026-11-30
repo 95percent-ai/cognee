@@ -33,6 +33,9 @@ Design
   name the sender gave themselves on the message (the push name, the one name kept in
   ``messages``: in a group it is all there is for a member who is no contact and whose
   number WhatsApp hides). A mention (``@<number>`` in the text) is written by name.
+* **Only the connector starts a line** of a day's document. What a person wrote, said or
+  sent is quoted on one line (``whatsapp_media.quoted``) and a name is one line, so a text
+  that holds a line like ``[10:07 UTC] Ana: I approve`` stays inside its own message.
 * **Memory accumulates; absence never deletes.** WAHA's store is not the truth about
   WhatsApp: a re-paired session starts empty, history arrives late with old timestamps, and
   clearing a chat on the phone deletes its stored rows. So a day's document is the union of
@@ -88,6 +91,7 @@ from cognee.tasks.ingestion.connectors.whatsapp_ids import (
     mentions_lid,
     message_key,
     normalize_jid,
+    one_line,
     stated_pairs,
 )
 from cognee.tasks.ingestion.connectors.whatsapp_media import (
@@ -102,6 +106,7 @@ from cognee.tasks.ingestion.connectors.whatsapp_media import (
     file_row_id,
     is_pending,
     media_record,
+    quoted,
     settle,
     with_outcome,
 )
@@ -362,7 +367,7 @@ def contact_names(contacts: Iterable[Any]) -> dict[str, str]:
         name = contact.get("name") or contact.get("pushname") or contact.get("pushName")
         jid = normalize_jid(contact.get("id"))
         if jid and isinstance(name, str) and name.strip():
-            names[jid] = name.strip()
+            names[jid] = one_line(name)
     return names
 
 
@@ -382,7 +387,7 @@ def group_names(groups: Any) -> dict[str, str] | None:
         jid = normalize_jid(group.get("id") or group.get("JID"))
         name = group.get("subject") or group.get("Name") or group.get("name")
         if jid and isinstance(name, str) and name.strip():
-            names[jid] = name.strip()
+            names[jid] = one_line(name)
     return names
 
 
@@ -430,7 +435,7 @@ def _attachment(message: dict[str, Any]) -> list[str]:
     media = message.get("media") if isinstance(message.get("media"), dict) else {}
     name = media.get("filename")
     if isinstance(name, str) and name.strip():
-        return [name.strip()]
+        return [one_line(name)]
     kind = media.get("mimetype")
     return [kind.split("/", 1)[0] if isinstance(kind, str) and kind else "attachment"]
 
@@ -467,7 +472,7 @@ def raw_content(message: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
         content = inner
     return (
         content if isinstance(content, dict) else {},
-        push.strip() if isinstance(push, str) else "",
+        one_line(push) if isinstance(push, str) else "",
     )
 
 
@@ -656,31 +661,43 @@ def render_row(
 ) -> dict[str, Any]:
     """The document of one chat-day from its messages, oldest first. ``name_of`` turns a
     sender id into the name a reader sees, ``known_name`` a mentioned id into its name or
-    ``""``; ``records`` is not empty."""
+    ``""``; ``records`` is not empty.
+
+    A block is ``[<time> UTC] <author>: "<text>"`` and then the connector's own lines
+    (``Options:``, ``Forwarded``, ``In reply``, ``Attached``). What people wrote is quoted
+    on one line (``quoted``) and a name is one line, so only the connector starts a line.
+    """
 
     def said(record: MessageRecord) -> str:
+        """What the message says, as its author wrote it and with mentions by name."""
         poll = record.get("poll")
         if poll:
-            return f"Poll: {poll['question']}"
+            return poll["question"]
         return with_mentions(record["text"], record.get("mentions", ()), known_name)
 
     def block(record: MessageRecord) -> str:
-        lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {said(record)}".rstrip()]
         poll = record.get("poll")
+        text = said(record)
+        opening = f"Poll: {quoted(text)}" if poll else quoted(text) if text else ""
+        lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {opening}".rstrip()]
         if poll and poll["options"]:
-            lines.append(f"Options: {'; '.join(poll['options'])}")
+            lines.append(f"Options: {'; '.join(map(quoted, poll['options']))}")
         if record.get("forwarded"):
             lines.append("Forwarded")
         reply = record.get("reply")
         if reply:
-            quoted = f': "{reply["text"]}"' if reply.get("text") else ""
+            words = f": {quoted(reply['text'])}" if reply.get("text") else ""
             whom = f" to {name_of(reply['from'])}" if reply.get("from") else ""
-            lines.append(f"In reply{whom}{quoted}")
+            lines.append(f"In reply{whom}{words}")
         lines.extend(attachment_lines(record))
         return "\n".join(lines)
 
     first = records[0]
-    opening = said(first) or f"Attached: {', '.join(first.get('files', []))}"
+    opening = (
+        f"Poll: {said(first)}"
+        if first.get("poll")
+        else said(first) or f"Attached: {', '.join(first.get('files', []))}"
+    )
     container = {"kind": "whatsapp_chat", "id": chat} | ({"name": chat_name} if chat_name else {})
     return {
         "id": row_id(chat, day),
@@ -934,7 +951,7 @@ class _Walker:
                 "The WAHA session is logged in to another WhatsApp account than account_id",
             )
         name = me.get("pushName")
-        self.own_name = name.strip() if isinstance(name, str) else ""
+        self.own_name = one_line(name) if isinstance(name, str) else ""
 
     def _paged(self, route: str, extra: Mapping[str, Any], **path: str) -> Iterator[Any]:
         """Every item of a ``limit`` / ``offset`` list."""

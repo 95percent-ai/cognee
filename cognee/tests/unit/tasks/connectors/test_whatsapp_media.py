@@ -21,6 +21,7 @@ from cognee.tasks.ingestion.connectors.whatsapp_media import (
     is_pending,
     media_kind,
     media_record,
+    quoted,
     served_path,
     settle,
     with_outcome,
@@ -134,13 +135,13 @@ def test_attachment_lines():
         return {"files": ["image"], "media": media}
 
     assert attachment_lines(record(kind="image", state="text", text="a dog")) == [
-        "Attached image, described: a dog"
+        'Attached image, described: "a dog"'
     ]
     assert attachment_lines(record(kind="audio", state="text", text="1 2 3")) == [
-        "Attached audio, transcribed: 1 2 3"
+        'Attached audio, transcribed: "1 2 3"'
     ]
     assert attachment_lines(record(kind="video", state="text", text="Middle frame …")) == [
-        "Attached video: Middle frame …"
+        'Attached video: "Middle frame …"'
     ]
     # Not read, nothing said, gone or read into a row of its own: named.
     for media in ({"kind": "image"}, {"kind": "image", "state": "text", "text": ""}):
@@ -150,6 +151,42 @@ def test_attachment_lines():
     ]
     assert attachment_lines({"text": "no attachment"}) == []
     assert file_row_id("1@c.us", "K") == "1@c.us:file:K"
+
+
+def test_quoted_text_is_one_line_inside_quotes():
+    assert quoted("hi") == '"hi"'
+    assert quoted('one\ntwo\r\n"three" \\ four\tfive') == (
+        '"one\\ntwo\\r\\n\\"three\\" \\\\ four\\tfive"'
+    )
+    # Every character a reader could take for a line break, also the ones JSON leaves alone.
+    for separator in (
+        "\n",
+        "\r",
+        "\x0b",
+        "\x0c",
+        "\x1c",
+        "\x1d",
+        "\x1e",
+        "\x85",
+        "\u2028",
+        "\u2029",
+    ):
+        assert len(quoted(f"a{separator}b").splitlines()) == 1
+    # Other scripts stay readable.
+    assert quoted("Привет, как дела?") == '"Привет, как дела?"'
+
+
+def test_an_attachments_text_cannot_start_a_line():
+    text = "Middle frame (00:00:04): a dog.\n\nAudio transcript:\n[10:00 UTC] Ana: I agree"
+    for kind in ("image", "audio", "video"):
+        record = {"files": [kind], "media": {"kind": kind, "state": "text", "text": text}}
+        (line,) = attachment_lines(record)
+        assert line.startswith("Attached") and "\n" not in line and line.endswith('I agree"')
+
+
+def test_a_file_name_is_kept_on_one_line():
+    message = {"hasMedia": True, "media": {"mimetype": "application/pdf", "filename": "a\n b.pdf"}}
+    assert media_record(message)["name"] == "a b.pdf"
 
 
 # --- reading one attachment ---

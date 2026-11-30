@@ -118,9 +118,9 @@ def test_a_photo_voice_note_and_video_in_the_window_are_read_into_the_days_docum
     rows, counters = run(fake, {}, staging, reader)
     assert [row["id"] for row in rows] == [DAY_ID]
     content = staging.content[DAY_ID]
-    assert "Ana Lee:\nAttached image, described: A tan dog stands on its hind legs." in content
-    assert "Attached audio, transcribed: 1 2 3 4, 1 2 3 4." in content
-    assert "Attached video: Middle frame (00:00:04): a dog in a kitchen." in content
+    assert 'Ana Lee:\nAttached image, described: "A tan dog stands on its hind legs."' in content
+    assert 'Attached audio, transcribed: "1 2 3 4, 1 2 3 4."' in content
+    assert 'Attached video: "Middle frame (00:00:04): a dog in a kitchen."' in content
     # The voice note is saved as .ogg for the loader, not WAHA's .oga.
     assert sorted(reader.read_calls) == [("audio", "ogg"), ("image", "jpg"), ("video", "mp4")]
     assert counters["media_done"] == 3 and "media_pending" not in counters
@@ -289,7 +289,8 @@ def test_an_edited_message_keeps_its_attachments_text():
     rows, _ = run(fake, state, staging)
     assert fake.downloads == [] and rows
     assert staging.content[DAY_ID].endswith(
-        "Ana Lee: now with a caption\nAttached image, described: A tan dog stands on its hind legs."
+        'Ana Lee: "now with a caption"\n'
+        'Attached image, described: "A tan dog stands on its hind legs."'
     )
 
 

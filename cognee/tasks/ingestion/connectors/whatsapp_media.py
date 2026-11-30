@@ -18,6 +18,7 @@ that need no file run first; files are fetched one at a time, ``MEDIA_INTERVAL_S
 apart; only the path of WAHA's file URL is used, on the configured WAHA server.
 """
 
+import json
 import mimetypes
 import os
 import shutil
@@ -28,6 +29,7 @@ from typing import Any, Literal, Protocol, TypedDict, cast
 from urllib.parse import urlparse
 
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.ingestion.connectors.whatsapp_ids import one_line
 
 logger = get_logger("whatsapp_connector")
 
@@ -108,7 +110,7 @@ def media_record(message: Mapping[str, Any]) -> MediaRecord | None:
     record: MediaRecord = {"kind": kind, "mimetype": _base_mimetype(media.get("mimetype"))}
     name = media.get("filename")
     if isinstance(name, str) and name.strip():
-        record["name"] = name.strip()
+        record["name"] = one_line(name)
     return record
 
 
@@ -162,6 +164,23 @@ def served_path(url: Any) -> str | None:
 _VERBS = {"image": "Attached image, described", "audio": "Attached audio, transcribed"}
 
 
+# The line separators ``json.dumps`` leaves as they are.
+_LINE_SEPARATORS = str.maketrans({"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
+
+
+def quoted(text: str) -> str:
+    """``text`` on one line inside double quotes, written as JSON writes a string: a line
+    break is ``\\n``, a quote ``\\"``.
+
+    Everything a person wrote, said or sent is rendered this way, so it stays inside the
+    quotes of its own message. It cannot start a line, and so cannot read as another
+    message (``[<time> UTC] <author>: ...``) or as one of the connector's own lines. Checked
+    with a model on 2026-11-30: a message whose text held such a line was read as two
+    messages when written plainly, indented or fenced, and as one when quoted.
+    """
+    return json.dumps(text, ensure_ascii=False).translate(_LINE_SEPARATORS)
+
+
 def attachment_lines(record: Mapping[str, Any]) -> list[str]:
     """What a day's document says about a message's attachment: its text when it was read,
     else its name (a file read into a row of its own is named here too)."""
@@ -169,8 +188,8 @@ def attachment_lines(record: Mapping[str, Any]) -> list[str]:
     text = media.get("text", "")
     if media.get("state") == "text" and text:
         if media.get("kind") == "video":
-            return [f"Attached video: {text}"]
-        return [f"{_VERBS[media['kind']]}: {text}"]
+            return [f"Attached video: {quoted(text)}"]
+        return [f"{_VERBS[media['kind']]}: {quoted(text)}"]
     files = record.get("files")
     return [f"Attached: {', '.join(files)}"] if files else []
 

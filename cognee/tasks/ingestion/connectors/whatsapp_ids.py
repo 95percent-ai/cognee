@@ -40,6 +40,12 @@ def normalize_jid(value: Any) -> Jid:
     return Jid(f"{user}@{server}") if user and server else Jid("")
 
 
+def one_line(name: str) -> str:
+    """``name`` on one line, every run of whitespace one space. A name is written outside
+    the quotes a message's text sits in, so it must not be able to start a line."""
+    return " ".join(name.split())
+
+
 def is_lid(jid: str) -> bool:
     return jid.endswith(f"@{LID_SERVER}")
 
