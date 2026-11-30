@@ -20,6 +20,7 @@
   "DELETE /api/v1/sessions/{session_id}",
   "DELETE /api/v1/skills/{skill_id}",
   "DELETE /api/v1/users/{id}",
+  "DELETE /api/v1/whatsapp/pairing",
   "GET /",
   "GET /api/v1/activity/agents",
   "GET /api/v1/activity/export/{dataset_id}",
@@ -100,6 +101,8 @@
   "GET /api/v1/visualize/json",
   "GET /api/v1/visualize/live-events",
   "GET /api/v1/visualize/semantic",
+  "GET /api/v1/whatsapp/chats",
+  "GET /api/v1/whatsapp/pairing",
   "GET /health",
   "GET /health/detailed",
   "PATCH /api/v1/datasets/{dataset_id}/schema",
@@ -156,6 +159,7 @@
   "POST /api/v1/sync",
   "POST /api/v1/users/get-user-id",
   "POST /api/v1/visualize/multi",
+  "POST /api/v1/whatsapp/pairing",
   "PUT /api/v1/datasets/{dataset_id}/schema",
   "PUT /api/v1/integrations/sync/policy",
   "PUT /api/v1/integrations/{provider}/folders",
@@ -163,5 +167,6 @@
   "PUT /api/v1/integrations/{provider}/resources",
   "PUT /api/v1/integrations/{provider}/sync/policy",
   "PUT /api/v1/slack/channels",
-  "PUT /api/v1/slack/settings"
+  "PUT /api/v1/slack/settings",
+  "PUT /api/v1/whatsapp/chats"
 ]

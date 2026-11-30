@@ -6,7 +6,9 @@ connectors too. Unset (or blank), connectors work on every surface: unlike URL
 ingestion and repository cloning (see
 :mod:`cognee.tasks.web_scraper.ssrf_protection`, where an unset value refuses
 API requests), a connector only reaches its provider's fixed hosts, so no
-caller chooses where the server connects. The check sits where the
+caller chooses where the server connects. WhatsApp reaches the WAHA server the
+operator names in ``WHATSAPP_WAHA_URL``, which may be an internal address: it is
+the deployment's setting, never a caller's. The check sits where the
 connections are made:
 
 * :func:`client_session` is how every aiohttp session in

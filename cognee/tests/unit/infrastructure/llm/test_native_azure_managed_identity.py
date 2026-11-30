@@ -50,7 +50,10 @@ def _config(**overrides):
         "image_transcribe_model": "",
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    config = SimpleNamespace(**values)
+    # LLMConfig resolves the speech model when an adapter is built.
+    config.resolved_transcription_model = lambda: config.transcription_model
+    return config
 
 
 @pytest.fixture(autouse=True)

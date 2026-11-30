@@ -212,7 +212,7 @@ def test_installing_libreoffice_retries_the_unchanged_file(tmp_path, legacy_case
 def test_parallel_legacy_conversions_keep_separate_profiles(legacy_case):
     # Two same-named inputs expose LibreOffice's shared-profile forwarding bug.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outputs = list(pool.map(drive._load_with_loader_engine, [str(legacy_case.path)] * 2))
+        outputs = list(pool.map(drive.load_with_loader_engine, [str(legacy_case.path)] * 2))
     assert outputs[0] == outputs[1]
     assert all(marker in outputs[0] for marker in legacy_case.expected)
 
@@ -262,11 +262,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
-from cognee.tasks.ingestion.connectors.google_drive import _load_with_loader_engine
+from cognee.tasks.ingestion.connectors.google_drive import load_with_loader_engine
 barrier = Barrier(3)
 def load(path):
     barrier.wait()
-    return _load_with_loader_engine(path)
+    return load_with_loader_engine(path)
 with ThreadPoolExecutor(max_workers=3) as pool:
     texts = list(pool.map(load, [str(Path(sys.argv[1]) / ('legacy.' + ext)) for ext in ('doc', 'ppt', 'xls')]))
 assert 'Tangerine' in texts[0] and 'Second legacy slide' in texts[1] and 'Čedomir' in texts[2]

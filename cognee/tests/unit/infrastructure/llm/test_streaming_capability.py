@@ -38,6 +38,9 @@ from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.ll
 from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.openai.adapter import (
     OpenAIAdapter,
 )
+from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.xai.adapter import (
+    XAIAdapter,
+)
 from cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter import (
     NativeLiteLLMAdapter,
 )
@@ -62,6 +65,8 @@ _INSTRUCTOR = "cognee.infrastructure.llm.structured_output_framework.litellm_ins
         # str` branch removes the only door to stream_text_completion. Those are
         # pinned as non-streaming below.
         OpenAIAdapter,
+        # Overrides only create_transcript, so the plain-text branch is intact.
+        XAIAdapter,
         # The default framework's adapter.
         NativeLiteLLMAdapter,
     ],

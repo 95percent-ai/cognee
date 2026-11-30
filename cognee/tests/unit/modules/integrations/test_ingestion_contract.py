@@ -418,6 +418,23 @@ def test_source_counts_keeps_only_non_negative_ints():
     assert ingestion.source_counts(source) == {"scanned": 2}
 
 
+def test_whatsapp_names_are_pinned_and_a_name_the_source_accepts():
+    # The literal is deliberate: the name is the staging table the source merges into, so a
+    # changed derivation would orphan every synced account. One account is one resource.
+    name = ingestion.resource_name("whatsapp", CREDENTIAL)
+    assert name == ingestion.resource_name("whatsapp", CREDENTIAL, "")
+    assert name == "whatsapp_e8ba1b716982492b069485f8"
+    assert ingestion.source_factory("whatsapp").__module__ == (
+        "cognee.tasks.ingestion.connectors.whatsapp"
+    )
+    # The host builds the WAHA client itself: it needs the server's URL beside its key.
+    with pytest.raises(KeyError, match="no service to build"):
+        ingestion.build_service("whatsapp", "key")
+    ingestion.source_factory("whatsapp")(
+        service=object(), session="cognee_s", account_id="12025550100@c.us", resource_name=name
+    )
+
+
 def test_importing_the_neutral_module_loads_no_provider_library():
     import subprocess
     import sys

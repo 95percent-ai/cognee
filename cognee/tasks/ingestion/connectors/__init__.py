@@ -2,7 +2,8 @@
 
 Install ``cognee[gmail]``, ``cognee[google-drive]`` or ``cognee[google-calendar]`` for the
 Google dependencies and ``cognee[evernote]`` for Evernote's Thrift client; the Apollo, Asana,
-Dropbox, Granola, Linear, Notion, Obsidian, OneNote, Slack, Telegram and Vercel sources need none.
+Dropbox, Granola, Linear, Notion, Obsidian, OneNote, Slack, Telegram, Vercel and WhatsApp sources
+need none.
 Importing this package does not load DLT or client libraries, authenticate, or start ingestion.
 Other connectors remain available in cognee-community.
 """
@@ -22,6 +23,7 @@ from .onenote import list_onenote_notebooks, onenote_source
 from .slack import build_slack_service, slack_source
 from .telegram import build_telegram_service, telegram_account_id, telegram_source
 from .vercel import build_vercel_service, vercel_source
+from .whatsapp import build_whatsapp_service, whatsapp_source
 
 __all__ = [
     "apollo_source",
@@ -38,6 +40,7 @@ __all__ = [
     "build_slack_service",
     "build_telegram_service",
     "build_vercel_service",
+    "build_whatsapp_service",
     "dropbox_account_id",
     "dropbox_source",
     "evernote_source",
@@ -54,4 +57,5 @@ __all__ = [
     "telegram_account_id",
     "telegram_source",
     "vercel_source",
+    "whatsapp_source",
 ]
