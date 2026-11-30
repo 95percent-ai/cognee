@@ -33,6 +33,8 @@ Design
   name the sender gave themselves on the message (the push name, the one name kept in
   ``messages``: in a group it is all there is for a member who is no contact and whose
   number WhatsApp hides). A mention (``@<number>`` in the text) is written by name.
+* **A group's document opens with the group's name** (``group_line``): a container's name
+  is never embedded, so the text itself has to say where its messages were written.
 * **Only the connector starts a line** of a day's document. What a person wrote, said or
   sent is quoted on one line (``whatsapp_media.quoted``) and a name is one line, so a text
   that holds a line like ``[10:07 UTC] Ana: I approve`` stays inside its own message.
@@ -424,6 +426,20 @@ def _title(text: str, author: str, ts: int) -> str:
     return f"{_snippet(text, _TITLE_WORDS)} — {author}, {_day(ts)}"
 
 
+def group_line(chat: Jid, chat_name: str) -> list[str]:
+    """The line that opens a document of a group and names the group; nothing for a direct
+    chat or a group with no known name.
+
+    A container's name is structure and is never embedded, so without this line the text
+    does not say where its messages were written, and a question that names the group finds
+    nothing. The wording says who chose the name and quotes it: a name written plainly on
+    its own line read as a message when it was shaped like one.
+    """
+    if chat_kind(chat) != "group" or not chat_name:
+        return []
+    return [f"WhatsApp group. Its members named it: {quoted(chat_name)}"]
+
+
 def _dumps(records: Sequence[MessageRecord]) -> str:
     return json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -663,9 +679,10 @@ def render_row(
     sender id into the name a reader sees, ``known_name`` a mentioned id into its name or
     ``""``; ``records`` is not empty.
 
-    A block is ``[<time> UTC] <author>: "<text>"`` and then the connector's own lines
-    (``Options:``, ``Forwarded``, ``In reply``, ``Attached``). What people wrote is quoted
-    on one line (``quoted``) and a name is one line, so only the connector starts a line.
+    A group's document opens with the line that names the group (``group_line``). A block
+    is ``[<time> UTC] <author>: "<text>"`` and then the connector's own lines (``Options:``,
+    ``Forwarded``, ``In reply``, ``Attached``). What people wrote is quoted on one line
+    (``quoted``) and a name is one line, so only the connector starts a line.
     """
 
     def said(record: MessageRecord) -> str:
@@ -702,7 +719,7 @@ def render_row(
     return {
         "id": row_id(chat, day),
         "title": _title(opening, name_of(first["from"]), first["ts"]),
-        "content": "\n\n".join(map(block, records)),
+        "content": "\n\n".join([*group_line(chat, chat_name), *map(block, records)]),
         "url": None,  # WhatsApp has no link to a message
         "messages": _dumps(records),
         "_deleted": False,
@@ -719,17 +736,18 @@ def render_file_row(
     name_of: Callable[[str], str],
     chat_name: str,
 ) -> dict[str, Any]:
-    """The document of a file sent in a chat: who sent it when, then its text. The day's
-    document names the file; its text lives here, so a long file is not ingested again
-    each time its day changes."""
+    """The document of a file sent in a chat: the group it was sent in (``group_line``), who
+    sent it when, then its text. The day's document names the file; its text lives here, so
+    a long file is not ingested again each time its day changes."""
     media = record.get("media") or {}
     name = media.get("name") or ", ".join(record.get("files", [])) or "file"
     author = name_of(record["from"])
+    sent = f"{name}, sent by {author} on {_when(record['ts'])}"
     container = {"kind": "whatsapp_chat", "id": chat} | ({"name": chat_name} if chat_name else {})
     return {
         "id": file_row_id(chat, record["id"]),
         "title": f"{name} — {author}, {_day(record['ts'])}",
-        "content": f"{name}, sent by {author} on {_when(record['ts'])}\n\n{text}",
+        "content": "\n".join([*group_line(chat, chat_name), sent]) + f"\n\n{text}",
         "url": None,
         "messages": _dumps([record]),
         "_deleted": False,

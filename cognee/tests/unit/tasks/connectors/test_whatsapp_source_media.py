@@ -195,7 +195,9 @@ def test_a_file_sent_in_a_group_names_a_sender_known_only_by_push_name():
     rows, _ = run(fake, {}, FakeStaging())
     file_row = next(row for row in rows if row["id"] == f"{team}:file:D1")
     assert file_row["title"] == "Report.pdf — Cy, 2026-11-29"
-    assert file_row["content"].startswith("Report.pdf, sent by Cy on ")
+    assert file_row["content"].startswith(
+        'WhatsApp group. Its members named it: "Launch team"\nReport.pdf, sent by Cy on '
+    )
     assert file_row["cognee_node_set"] == [f"whatsapp:chat:{team}", "whatsapp:group"]
 
 
