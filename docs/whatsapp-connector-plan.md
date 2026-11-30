@@ -22,7 +22,7 @@ into the PR title).
 | 5. Assistant, ratings, member link | Not started. `whatsapp_member` is not registered yet |
 | 6. Docs, examples READMEs, frontend | Not started |
 | 7. Media: the content of attachments | Done on 2026-11-30, with section 7 as changed on 2026-11-29 (see "Changes to section 7"), and run on the paired account ("Live run of 2026-11-30"). Built with it: xAI as an LLM provider, the video loader's `describe_frame`, Drive's file helpers moved to `file_text.py` |
-| 8. Groups: what a group's day says | Done on 2026-11-30 against the in-memory WAHA, both engine shapes ("Groups (2026-11-30)"). Run on a real group the same day, with the account's own messages only ("Live run on a group"); mentions, forwards, polls and another member's messages are not yet seen live |
+| 8. Groups: what a group's day says | Done on 2026-11-30 against the in-memory WAHA, both engine shapes ("Groups (2026-11-30)"). Run on a real group the same day, with the account's own messages only ("Live run on a group"); a reply, a mention and a poll then ran live in a direct chat. A forward, a disappearing message and another member's message in a group are not yet seen live |
 
 Step 1 was written before the spike, so the parts the spike decides are kept in one place
 each: paging in `_Walker._walk`, id rules in `normalize_jid` / `message_key` /
@@ -214,6 +214,33 @@ Left as it was, and why:
   written again only when its messages change.
 - The voice note's transcript is English words that make no sense; the speech was probably
   not English. Not checked against the recording.
+
+#### A reply, a mention and a poll, live (2026-11-30)
+
+The owner then sent four messages from their personal phone. They arrived in the direct
+chat with the account, not in the group, so they check the payload paths and not a second
+member of a group. NOWEB, each message keyed by the sender's LID with `remoteJidAlt` the
+number, `pushName` set, no wrapper:
+
+- **A reply**: `extendedTextMessage.contextInfo` with `stanzaId`, `participant` (the
+  number) and `quotedMessage`; WAHA's `replyTo` carries the id, the participant and the
+  body. Rendered `In reply to <name>: "<words>"`.
+- **A mention**: the body is `@<the account's LID digits> how are you` and
+  `extendedTextMessage.contextInfo.mentionedJid` is `["<the account's LID>"]`, as read from
+  WAHA's code. Stored raw in `mentions` and rendered `@<the account's own name>`: the LID
+  resolves to the account through WAHA's LID list.
+- **A poll**: `pollCreationMessageV3` with `name` and `options[].optionName`
+  (`selectableOptionsCount: 0`), `body: null`. Stored as `poll` and rendered
+  `Poll: "<question>"` and `Options: "1"; "2"; "3"`.
+- **The message sent as a forward** carries no forward flag: its `contextInfo` is
+  `{"pairedMediaType": 0}`, with no `isForwarded` and no `forwardingScore`. It is rendered
+  as an ordinary message, which is right for what WAHA holds. How it was sent is not known
+  (text shared or pasted from another app is not a forward), so `isForwarded` is still
+  unseen.
+
+The sync took 54 s and wrote the one day (`emitted` 1, no media request); a repeat wrote
+nothing. `recall` answered correctly who mentioned whom, what the poll asked and offered,
+which message the reply answered, and who wrote the fourth message.
 
 **For step 5.** A WhatsApp member who joins a group does not see its earlier messages,
 unlike a member who joins a Slack channel. An `@cognee` answer posted in a group reads the
@@ -890,10 +917,11 @@ For media (section 7), what is left after 2026-11-29:
 For groups, on a real group (the first run on one had only the account's own messages):
 
 15. NOWEB: the paths read from WAHA's code and not yet seen live, which are
-    `contextInfo.mentionedJid`, `contextInfo.isForwarded`, `pollCreationMessage*`, and the
-    `ephemeralMessage` wrapper with disappearing messages on. Also another member's message
-    (its push name, whether its key states `participantAlt`), and whether WAHA's contact
-    list names group members. Seen: a group's messages name their sender by LID.
+    `contextInfo.isForwarded` and the `ephemeralMessage` wrapper with disappearing messages
+    on. Also another member's message in a group (its push name, whether its key states
+    `participantAlt`), and whether WAHA's contact list names group members. Seen on
+    2026-11-30: `contextInfo.mentionedJid` and `pollCreationMessageV3` (in a direct chat),
+    and that a group's messages name their sender by LID.
 16. GOWS: the same paths, and `Info.PushName`.
 17. A line that says whom a direct chat is with, in a wording a name shaped like a message
     cannot abuse; and the language of a voice note's transcript.
