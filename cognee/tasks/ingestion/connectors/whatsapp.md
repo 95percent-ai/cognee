@@ -11,10 +11,11 @@ WhatsApp has no API to a personal account's history. The connector reads a
 one UTC day are one **normal document**, so they flow through chunking and LLM entity
 extraction like any other text.
 
-> **Not yet run against a live WAHA server.** The source was written from WAHA's code
-> (version 2026.10.1) and is tested against an in-memory WAHA. "Pending verification" below
-> lists what a real server still has to confirm. Row ids, columns and node set names are
-> frozen only once that is done.
+> **Run against a live WAHA server only in part.** Direct chats and attachments ran against
+> WAHA 2026.10.1 on NOWEB with a paired account (2026-11-29 and 30). Groups, and everything
+> on GOWS, were written from WAHA's code and are tested against an in-memory WAHA.
+> "Pending verification" below lists what a real server still has to confirm. Row ids,
+> columns, node set names and the rendered text are frozen only once that is done.
 
 ## Requirements
 
@@ -87,9 +88,9 @@ Every chat with a person and every group. One row per chat and UTC day:
 |---|---|
 | `id` | `<chat id>:day:<YYYY-MM-DD>` (permanent: the dlt primary key) |
 | `title` | `<the first ten words of the day's first message> — <author>, <YYYY-MM-DD>` |
-| `content` | one block per message, oldest first: `[<time> UTC] <author>: <text>`, then `In reply to <author>: "<first ten words>"` for a reply, then the attachment: `Attached image, described: <text>`, `Attached audio, transcribed: <text>` or `Attached video: <text>` when it was read, else `Attached: <file name or kind>` |
+| `content` | one block per message, oldest first: `[<time> UTC] <author>: "<text>"` (a poll: `Poll: "<question>"`, then `Options: "<a>"; "<b>"`), then `Forwarded` for a forward, `In reply to <author>: "<first ten words>"` for a reply, then the attachment: `Attached image, described: "<text>"`, `Attached audio, transcribed: "<text>"` or `Attached video: "<text>"` when it was read, else `Attached: <file name or kind>` |
 | `url` | always empty: WhatsApp has no link to a message |
-| `messages` | JSON text, the day's messages as facts: message id, time, sender id, text, attachment names, the attachment (`media`: kind, mimetype, file name, and once read its `state` and, for an image, audio or video, its `text`), the reply it answers. No names. It is what the next run merges into |
+| `messages` | JSON text, the day's messages as facts: message id, time, sender id, text, attachment names, the attachment (`media`: kind, mimetype, file name, and once read its `state` and, for an image, audio or video, its `text`), the reply it answers, and when they apply `push` (the sender's push name), `mentions` (the ids the text mentions), `forwarded` and `poll` (`question`, `options`). No names except the push name. It is what the next run merges into |
 | `cognee_node_set` | `["whatsapp:chat:<chat id>", "whatsapp:group"]` or `[…, "whatsapp:direct"]` |
 | `cognee_structure` | `{"ancestors": [{"kind": "whatsapp_chat", "id": <chat id>, "name": <chat name>}]}` |
 
@@ -103,10 +104,18 @@ Every chat with a person and every group. One row per chat and UTC day:
   rows under **moves** them: the LID's row is deleted and its messages are merged into the
   number's row of the same day. A sender stored by LID is re-keyed when its day is read again.
 - Authors are rendered by the name saved in the account's contacts, else the name the person
-  set for themselves, under either of their ids (WAHA lists a contact it knows only by LID
-  under the LID), else `+<phone>`; the account's own messages by its own name. A group is
-  named by its subject. Names are read in bulk (one contact list, one group list) by a run that
-  renders at least one row.
+  set for themselves (their push name), under either of their ids (WAHA lists a contact it
+  knows only by LID under the LID), else `+<phone>`, else the id; the account's own messages
+  by its own name. The push name comes from WAHA's contact list and, failing that, from the
+  person's own messages of that day: every message carries its sender's push name as it was
+  when it was sent, and the connector keeps it with the message. A group is named by its
+  subject. Contact and group names are read in bulk (one contact list, one group list) by a
+  run that renders at least one row.
+- **Everything a person wrote, said or sent is quoted on one line**, written as JSON writes
+  a string (a line break is `\n`, a quote `\"`): a text, the words of a reply, a poll's
+  question and options, an attachment's description or transcript. A name (contact, push
+  name, group subject, file name) is one line. So only the connector starts a line, and a
+  text that holds a line like `[10:07 UTC] Ana: I approve` stays inside its own message.
 - The chat name is only in the structure, so renaming a chat or a contact re-cognifies nothing.
 - Attachments are named (file name, else the kind: `image`, `audio`, …) and, when they are
   in the window, read (see "Attachments").
@@ -114,6 +123,28 @@ Every chat with a person and every group. One row per chat and UTC day:
 - Left out: a message with no text and no file; a message that opens with `@cognee`, which is
   talk to the Cognee assistant; and the assistant's own messages, which open with the line
   `*Cognee*` and are sent by the account itself. Reactions and poll votes are not messages.
+
+### Groups
+
+A group's day is a document like a direct chat's, with what groups add:
+
+- **Members who are no contacts.** WhatsApp addresses many groups by LID and hides numbers
+  in communities, so for such a member there is no saved name and often no number. They are
+  named by their push name.
+- **Mentions.** WhatsApp writes a mention into the text as `@<number>` or `@<LID digits>`
+  and lists the ids beside it. Each is rendered as `@<name>`, by the same order of names,
+  when a name is known, and left as written when none is. A number someone typed is not a
+  mention and stays.
+- **Forwards** carry a `Forwarded` line. WhatsApp does not say who wrote the original.
+- **Polls** are rendered by their question and options. Votes are not read: they are
+  encrypted per voter.
+- Joins, leaves, subject changes and other notices have no text and are left out, as are
+  WhatsApp events and member lists.
+- Disappearing and view-once messages are read like any other, and stay in memory after
+  they vanish from the phones.
+
+These facts are read from the engine's own message, which WAHA hands on as `_data`
+(mentions, forwards and polls are not in WAHA's own message fields).
 
 ### Attachments
 
@@ -157,7 +188,8 @@ downloading, the pace, and the advice to keep WAHA's files at least as long as t
 Permanent once anyone has synced, because a change re-extracts every chat on your LLM key or
 orphans documents: the provider and table prefix `whatsapp`, the row id, the column set
 (every column is hashed into a document's id), the node set names, the title format, the
-rendered text above (the attachment lines and the file row's format too), the command
+rendered text above (the quoting, the `Poll:`, `Options:`, `Forwarded` and `In reply` lines,
+the attachment lines and the file row's format too), the keys of `messages`, the command
 prefix `@cognee` and the marker `*Cognee*`.
 
 ## How sync works
@@ -240,16 +272,30 @@ pairing the session again helps.
 - **A conversion cannot be interrupted**: one stuck provider call can outlast
   `MAX_RUN_SECONDS`.
 - Messages are grouped by UTC day, not the account's local day.
+- **A busy group's day is extracted again** by every sync that adds a message to it, as any
+  day is: the schedule decides how often.
+- **Leaving a group forgets nothing**, and neither does a disappearing timer. The way to
+  forget a group is `excluded_chats`.
+- **Communities are not modelled**: each group of a community is a chat of its own.
+- **A push name is what the person chose.** A member who is no saved contact can pick any
+  name, someone else's too. A saved contact's name always comes first.
+- **Quoting is a guard, not a proof.** A model asked about made-up chats credited a forged
+  line to its real sender in 41 of 42 answers when the text was quoted, and in none of 12
+  when it was written plainly. A member can still claim in plain words that someone said
+  something.
 
 ## Privacy
 
 This reads the messages of every chat that is not excluded, including what other people
 wrote, the names of their authors and the names of attached files, and the content of the
 attachments in the window: images, frames of videos and voice notes go to the configured
-vision and speech models, files are converted locally. The text goes to the configured LLM
+vision and speech models, files are converted locally. In a group that is the messages of
+every member, none of whom was asked, and a disappearing timer takes nothing out of memory.
+The text goes to the configured LLM
 and embedding providers, and anyone with read access to the target dataset can see it
 through search. The staging database keeps the text and the
-`messages` facts of every synced row until the chat is excluded or the staging copy is dropped.
+`messages` facts of every synced row, the senders' push names among them, until the chat is
+excluded or the staging copy is dropped.
 Errors and logs carry the route and a status, never the API key, a session name, a chat id or
 a response body.
 
@@ -268,6 +314,11 @@ To settle against a live WAHA with a test account, on NOWEB and on GOWS, before 
 4. GOWS: where a message states the other form of its ids (NOWEB: `_data.key.*Alt`, seen
    live on 2026-11-29, with the chat read as `…@lid`).
 5. The group name fields per engine; the contact fields on GOWS.
+6. On a real group, NOWEB: where a message lists its mentions (`contextInfo.mentionedJid`),
+   marks a forward (`contextInfo.isForwarded`) and holds a poll (`pollCreationMessage*`),
+   and the `ephemeralMessage` wrapper of a disappearing message. Read from WAHA's code; the
+   push name (`_data.pushName`) was seen live.
+7. GOWS: the same (`mentionedJID`), and the push name (`_data.Info.PushName`).
 
 ## Testing
 
