@@ -11,6 +11,7 @@ from cognee.tasks.ingestion.connectors.whatsapp_ids import (
     display_name,
     is_lid,
     is_phone,
+    known_name,
     mentions_lid,
     message_key,
     normalize_jid,
@@ -185,9 +186,14 @@ def test_directories_compare_by_what_they_know():
 # --- names ---
 
 
-def _name(jid, contacts, lids=NO_LIDS, own_name="Acme Ltd"):
-    return display_name(
-        Jid(jid), account_id=ACCOUNT, own_name=own_name, contacts=contacts, lids=lids
+def _name(jid, contacts, lids=NO_LIDS, own_name="Acme Ltd", pushed=None, name=display_name):
+    return name(
+        Jid(jid),
+        account_id=ACCOUNT,
+        own_name=own_name,
+        contacts=contacts,
+        lids=lids,
+        pushed=pushed or {},
     )
 
 
@@ -215,3 +221,29 @@ def test_without_a_name_a_number_is_shown_and_an_unknown_lid_as_it_is():
     assert _name(LID, {}, lids) == "+12025550123"
     assert _name("9@lid", {}) == "9@lid"
     assert _name("", {}) == "unknown"
+
+
+def test_a_push_name_names_a_sender_who_is_no_contact_under_either_id():
+    """A group member whose number WhatsApp hides: the push name is all there is."""
+    assert _name("9@lid", {}, pushed={"9@lid": "Cy"}) == "Cy"
+    lids = LidDirectory({LID: NUMBER})
+    assert _name(LID, {}, lids, pushed={NUMBER: "ana_l"}) == "ana_l"
+    assert _name(NUMBER, {}, lids, pushed={LID: "ana_l"}) == "ana_l"
+
+
+def test_a_contacts_name_and_the_accounts_own_come_before_a_push_name():
+    lids = LidDirectory({LID: NUMBER})
+    assert _name(NUMBER, {LID: "Ana Lee (saved)"}, lids, pushed={NUMBER: "ana_l"}) == (
+        "Ana Lee (saved)"
+    )
+    assert _name(ACCOUNT, {}, pushed={ACCOUNT: "someone else"}) == "Acme Ltd"
+
+
+def test_the_known_name_is_empty_where_the_display_name_falls_back_to_an_id():
+    lids = LidDirectory({LID: NUMBER})
+    assert _name(LID, {}, lids, name=known_name) == ""
+    assert _name("9@lid", {}, name=known_name) == ""
+    assert _name("", {}, name=known_name) == ""
+    assert _name(LID, {LID: "ana_l"}, lids, name=known_name) == "ana_l"
+    assert _name("9@lid", {}, pushed={"9@lid": "Cy"}, name=known_name) == "Cy"
+    assert _name(ACCOUNT, {}, name=known_name) == "Acme Ltd"

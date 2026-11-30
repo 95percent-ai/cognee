@@ -26,13 +26,17 @@ from cognee.tasks.ingestion.connectors.whatsapp import (
     WahaUnavailableError,
     WhatsAppSourceError,
     _iter_rows,
+    mentioned,
     merge_day,
     message_key,
     normalize_jid,
     parse_messages,
+    push_names,
+    raw_content,
     render_row,
     to_record,
     whatsapp_source,
+    with_mentions,
 )
 from cognee.tasks.ingestion.connectors.whatsapp_ids import LidDirectory
 from cognee.tasks.ingestion.dlt_utils import DOCUMENT_COLUMN_HINTS
@@ -485,6 +489,219 @@ def test_render_row_is_a_function_of_its_messages_and_names():
     assert (
         render_row(ANA, "2026-11-05", records, name_of=names.__getitem__, chat_name="") == unnamed
     )
+
+
+# --- what the engine's own message adds: push names and mentions ---
+
+CY = "100000000000003@lid"  # a group member whose number WhatsApp hides
+
+
+def _noweb(content: dict, push: str = "") -> dict:
+    return {"_data": {"key": {}, "pushName": push, "message": content}}
+
+
+def _gows(content: dict, push: str = "") -> dict:
+    return {"_data": {"Info": {"PushName": push}, "Message": content}}
+
+
+@pytest.mark.parametrize("shape", [_noweb, _gows])
+def test_raw_content_reads_either_engines_message(shape):
+    content = {"conversation": "hi", "messageContextInfo": {}}
+    assert raw_content(shape(content, " Cy ")) == (content, "Cy")
+    assert raw_content(shape(content)) == (content, "")
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "ephemeralMessage",  # a disappearing message
+        "viewOnceMessage",
+        "viewOnceMessageV2",
+        "viewOnceMessageV2Extension",
+        "documentWithCaptionMessage",
+    ],
+)
+def test_raw_content_takes_the_content_out_of_its_wrappers(wrapper):
+    content = {"extendedTextMessage": {"text": "hi"}}
+    wrapped = {wrapper: {"message": content}, "messageContextInfo": {}}
+    assert raw_content(_noweb(wrapped))[0] == content
+    twice = {"ephemeralMessage": {"message": wrapped}}
+    assert raw_content(_gows(twice))[0] == content
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {},
+        {"_data": None},
+        {"_data": {"key": {}}},
+        {"_data": {"message": None, "pushName": None}},
+        {"_data": {"message": "text", "pushName": 7}},
+        {"_data": {"Info": {}, "Message": None}},
+    ],
+)
+def test_raw_content_of_a_message_without_one_is_empty(message):
+    assert raw_content(message) == ({}, "")
+
+
+@pytest.mark.parametrize("field", ["mentionedJid", "mentionedJID"])  # NOWEB, GOWS
+def test_the_mentions_are_the_listed_ids_written_in_the_text(field):
+    context = {field: ["12025550101@s.whatsapp.net", CY, "12025550101:7@s.whatsapp.net", BEN]}
+    text = f"@12025550101 and @{CY.split('@')[0]}, see above"
+    # Listed once each, in WhatsApp's order; Ben is listed and not written.
+    assert mentioned(context, text) == [ANA, CY]
+    assert mentioned({}, text) == [] and mentioned({field: "x"}, text) == []
+    assert mentioned({field: [None, 7, "nobody"]}, text) == []
+
+
+def test_a_mention_is_written_by_name():
+    names = {ANA: "Ana Lee", CY: "Cy", ACCOUNT: OWNER}
+    name = lambda jid: names.get(jid, "")
+    cy = CY.split("@")[0]
+    text = f"@12025550101 @{cy}, ask @12025550100. Call 12025550101 or @12025550102"
+    assert with_mentions(text, [ANA, CY, ACCOUNT, BEN], name) == (
+        # Ben is mentioned and has no name; the bare number is no mention.
+        f"@Ana Lee @Cy, ask @{OWNER}. Call 12025550101 or @12025550102"
+    )
+    # A number that is written and not listed as a mention stays.
+    assert with_mentions("@12025550101 wrote it", [], name) == "@12025550101 wrote it"
+    # An id is matched whole: a longer number that starts like a mentioned one is another.
+    assert with_mentions("@120255501019", [ANA], name) == "@120255501019"
+    # A name that looks like a mention is not read again.
+    assert with_mentions("@12025550101", [ANA, BEN], {ANA: "@12025550102"}.get) == ("@@12025550102")
+
+
+def test_to_record_keeps_the_push_name_and_the_mentions():
+    kwargs = {"chat": TEAM, "account_id": ACCOUNT, "canonical": lambda jid: jid}
+    context = {"mentionedJid": ["12025550101@s.whatsapp.net"]}
+    content = {"extendedTextMessage": {"text": "@12025550101 hi", "contextInfo": context}}
+    message = {"body": "@12025550101 hi", "participant": CY, **_noweb(content, "Cy")}
+    assert to_record(message, at(0), "G1", **kwargs) == {
+        "id": "G1",
+        "ts": at(0),
+        "from": CY,
+        "me": False,
+        "text": "@12025550101 hi",
+        "push": "Cy",
+        "mentions": [ANA],
+    }
+    # The account's own name comes from its session, not from its messages.
+    own = to_record({**message, "fromMe": True}, at(0), "G1", **kwargs)
+    assert "push" not in own and own["mentions"] == [ANA]
+    # A mention in a caption sits in the image's context.
+    captioned = {"imageMessage": {"caption": "@12025550101", "contextInfo": context}}
+    photo = {"body": "@12025550101", "participant": CY, **_gows(captioned)}
+    assert to_record(photo, at(0), "G2", **kwargs)["mentions"] == [ANA]
+
+
+def test_the_newest_push_name_of_a_sender_names_them():
+    records = [
+        {**_record("G1", 1, sender=CY), "push": "C"},
+        {**_record("G2", 2, sender=CY), "push": "Cy"},
+        _record("G3", 3, sender=CY),
+        _record("G4", 4, sender=ANA),
+    ]
+    assert push_names(records) == {CY: "Cy"}
+
+
+def test_render_row_names_the_mentioned_in_the_text_and_the_title():
+    records = [{**_record("G1", 1, "@12025550101 look", sender=BEN), "mentions": [ANA]}]
+    row = render_row(
+        TEAM,
+        "2026-11-05",
+        records,
+        name_of={BEN: "ben"}.__getitem__,
+        chat_name="Launch team",
+        known_name={ANA: "Ana Lee"}.get,
+    )
+    assert row["content"] == "[2026-11-05 10:01 UTC] ben: @Ana Lee look"
+    assert row["title"] == "@Ana Lee look — ben, 2026-11-05"
+    # The facts keep the text as it was sent.
+    assert json.loads(row["messages"]) == records
+
+
+def _group() -> FakeWaha:
+    """A group addressed by LID: Cy is no contact and WhatsApp hides the number."""
+    fake = FakeWaha()
+    fake.add_contact(ANA, name="Ana Lee")
+    fake.add_group(TEAM, "Launch team")
+    return fake
+
+
+def test_a_group_member_known_only_by_lid_is_named_by_the_push_name():
+    fake = _group()
+    asked = fake.send(TEAM, "G1", at(0, 1), "Who has the keys?", sender=CY, push="Cy")
+    fake.send(
+        TEAM,
+        "G2",
+        at(0, 2),
+        "I do.",
+        sender=ANA,
+        push="ana_l",
+        replyTo={"id": "G1", "participant": CY, "body": fake.messages[asked]["body"]},
+    )
+    rows, _ = run(fake, {}, FakeStaging())
+    assert rows[0]["title"] == "Who has the keys? — Cy, 2026-11-05"
+    assert rows[0]["content"] == (
+        "[2026-11-05 10:01 UTC] Cy: Who has the keys?\n\n"
+        # A saved contact keeps the saved name; the person replied to wrote that day.
+        "[2026-11-05 10:02 UTC] Ana Lee: I do.\n"
+        'In reply to Cy: "Who has the keys?"'
+    )
+    assert "@lid" not in rows[0]["content"] + rows[0]["title"]
+
+
+def test_a_direct_chat_with_a_stranger_is_named_by_the_push_name():
+    fake = FakeWaha()
+    fake.send(CY, "D1", at(0), "Hello", push="Cy")
+    rows, _ = run(fake, {}, FakeStaging())
+    assert rows[0]["content"] == "[2026-11-05 10:00 UTC] Cy: Hello"
+    assert rows[0][dlt_utils.STRUCTURE_COLUMN]["ancestors"][0]["name"] == "Cy"
+
+
+@pytest.mark.parametrize("engine", ["NOWEB", "GOWS"])
+def test_mentions_in_a_group_are_written_by_name(engine):
+    fake = FakeWaha(engine=engine)
+    fake.add_contact(ANA, name="Ana Lee")
+    fake.add_group(TEAM, "Launch team")
+    cy = CY.split("@")[0]
+    fake.send(TEAM, "G1", at(0, 1), "Morning", sender=CY, push="Cy")
+    fake.send(
+        TEAM,
+        "G2",
+        at(0, 2),
+        f"@12025550100 and @{cy}, the keys are with @12025550101. Not @12025550102.",
+        sender=BEN,
+        push="ben",
+        mentions=[ACCOUNT, CY, ANA, BEN],
+        wrapper="ephemeralMessage",
+    )
+    _, _, staging = synced(fake)
+    assert staging.content[day_id(TEAM, 0)] == (
+        "[2026-11-05 10:01 UTC] Cy: Morning\n\n"
+        # The account, a member known by push name, a contact; Ben's own push name names
+        # him as the author and as the person mentioned.
+        f"[2026-11-05 10:02 UTC] ben: @{OWNER} and @Cy, the keys are with @Ana Lee. Not @ben."
+    )
+    stored = json.loads(staging.stored[day_id(TEAM, 0)])
+    assert stored[1]["mentions"] == [ACCOUNT, CY, ANA, BEN] and stored[1]["push"] == "ben"
+
+
+def test_a_mention_by_lid_is_named_through_the_number_waha_knows():
+    fake = _group()
+    fake.add_lid("777@lid", ANA)
+    fake.send(TEAM, "G1", at(0), "@777 look", sender=BEN, push="ben", mentions=["777@lid"])
+    rows, _ = run(fake, {}, FakeStaging())
+    assert rows[0]["content"] == "[2026-11-05 10:00 UTC] ben: @Ana Lee look"
+    assert len(fake.requests(LIDS_ROUTE)) == 1
+
+
+def test_a_day_with_push_names_and_mentions_is_stable():
+    fake = _group()
+    fake.send(TEAM, "G1", at(0), "@12025550101 hi", sender=CY, push="Cy", mentions=[ANA])
+    _, state, staging = synced(fake)
+    rows, stats = run(fake, state, staging)
+    assert rows == [] and stats["skipped"] == 1
 
 
 # --- the pass and the merge ---

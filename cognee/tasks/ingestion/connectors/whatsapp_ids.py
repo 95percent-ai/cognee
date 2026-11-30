@@ -16,6 +16,7 @@ Everything in this module is pure.
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, NewType
 
 # A WhatsApp id in normal form (see ``normalize_jid``); ``Jid("")`` for no id.
@@ -155,6 +156,34 @@ class LidDirectory:
 
 
 NO_LIDS = LidDirectory()
+NO_NAMES: Mapping[str, str] = MappingProxyType({})
+
+
+def known_name(
+    jid: Jid,
+    *,
+    account_id: str,
+    own_name: str,
+    contacts: Mapping[str, str],
+    lids: LidDirectory = NO_LIDS,
+    pushed: Mapping[str, str] = NO_NAMES,
+) -> str:
+    """The name known for ``jid``, ``""`` when there is none: the account's own name, a
+    contact's name under any of its ids (WAHA lists a contact it knows only by LID under the
+    LID), else the name the person gave themselves on a message (``pushed``, by sender id).
+
+    The push name comes last: in a group it is all there is for a member who is no contact
+    and whose number WhatsApp hides, but anyone can choose any.
+    """
+    number = lids.resolve(jid)
+    if number == account_id and own_name:
+        return own_name
+    aliases = sorted(lids.aliases(jid), key=lambda alias: (alias != number, alias))
+    for names in (contacts, pushed):
+        for alias in aliases:
+            if names.get(alias):
+                return names[alias]
+    return ""
 
 
 def display_name(
@@ -164,15 +193,15 @@ def display_name(
     own_name: str,
     contacts: Mapping[str, str],
     lids: LidDirectory = NO_LIDS,
+    pushed: Mapping[str, str] = NO_NAMES,
 ) -> str:
-    """The name a reader sees for ``jid``: the account's own name, a contact's name under
-    any of its ids (WAHA lists a contact it knows only by LID under the LID), else the
-    phone number, else the id as it is."""
+    """The name a reader sees for ``jid``: the known name (``known_name``), else the phone
+    number, else the id as it is."""
+    name = known_name(
+        jid, account_id=account_id, own_name=own_name, contacts=contacts, lids=lids, pushed=pushed
+    )
+    if name:
+        return name
     number = lids.resolve(jid)
-    if number == account_id and own_name:
-        return own_name
-    for alias in sorted(lids.aliases(jid), key=lambda alias: (alias != number, alias)):
-        if contacts.get(alias):
-            return contacts[alias]
     user, _, server = number.partition("@")
     return f"+{user}" if server == PHONE_SERVER and user.isdigit() else number or "unknown"

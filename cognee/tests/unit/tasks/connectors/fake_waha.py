@@ -63,13 +63,19 @@ class FakeWaha:
         hidden: bool = False,
         chat_alt: str | None = None,
         sender_alt: str | None = None,
+        push: str | None = None,
+        mentions: list[str] | None = None,
+        wrapper: str | None = None,
         **extra: Any,
     ) -> str:
         """Store one message; ``sender`` is the member who wrote it in a group.
 
         ``chat_alt`` / ``sender_alt`` are the other form of the chat's / sender's id, which
         NOWEB keeps in WhatsApp's message key (``remoteJidAlt``, ``participantAlt``), in
-        the wire form ``<number>@s.whatsapp.net``.
+        the wire form ``<number>@s.whatsapp.net``. ``push`` is the sender's push name and
+        ``mentions`` the ids the text mentions (as ``@<user part>``); ``wrapper`` puts the
+        content inside ``ephemeralMessage`` or the like. All of these live in the engine's
+        own message, ``_data``, in the engine's shape.
         """
         full_id = f"{str(from_me).lower()}_{chat}_{key}" + (f"_{sender}" if sender else "")
         message = {
@@ -83,17 +89,42 @@ class FakeWaha:
         }
         if sender:
             message["participant"] = sender
+        data: dict[str, Any] = {}
         if chat_alt or sender_alt:
             wire = {"remoteJid": chat, "fromMe": from_me, "id": key, "participant": sender or ""}
             if chat_alt:
                 wire["remoteJidAlt"] = chat_alt.replace("@c.us", "@s.whatsapp.net")
             if sender_alt:
                 wire["participantAlt"] = sender_alt.replace("@c.us", "@s.whatsapp.net")
-            message["_data"] = {"key": wire}
+            data["key"] = wire
+        gows = self.engine == "GOWS"
+        content = self._content(text, mentions=mentions)
+        if content and wrapper:
+            content = {wrapper: {"message": content}}
+        if content:
+            data["Message" if gows else "message"] = content
+        if push and gows:
+            data["Info"] = {"PushName": push}
+        elif push:
+            data["pushName"] = push
+        if data:
+            message["_data"] = data
         self.messages[full_id] = message
         if hidden:
             self.hidden.add(full_id)
         return full_id
+
+    def _content(self, text: str, *, mentions: list[str] | None) -> dict[str, Any]:
+        """WhatsApp's content object, when the message has something WAHA's own fields do
+        not carry; ``{}`` otherwise (the tests then read no ``_data`` for it)."""
+        if not mentions:
+            return {}
+        listed = [jid.replace("@c.us", "@s.whatsapp.net") for jid in mentions]
+        context = {"mentionedJID" if self.engine == "GOWS" else "mentionedJid": listed}
+        return {
+            "extendedTextMessage": {"text": text, "contextInfo": context},
+            "messageContextInfo": {"messageSecret": "c2VjcmV0"},
+        }
 
     def attach(
         self,

@@ -186,6 +186,34 @@ def test_a_pdf_becomes_a_row_of_its_own_and_the_day_names_it():
     }
 
 
+def test_a_file_sent_in_a_group_names_a_sender_known_only_by_push_name():
+    cy, team = "100000000000003@lid", "120363000000000001@g.us"
+    fake = FakeWaha()
+    fake.add_group(team, "Launch team")
+    full_id = fake.send(team, "D1", at(2), "", sender=cy, push="Cy")
+    fake.attach(full_id, "application/pdf", filename="Report.pdf")
+    rows, _ = run(fake, {}, FakeStaging())
+    file_row = next(row for row in rows if row["id"] == f"{team}:file:D1")
+    assert file_row["title"] == "Report.pdf — Cy, 2026-11-29"
+    assert file_row["content"].startswith("Report.pdf, sent by Cy on ")
+    assert file_row["cognee_node_set"] == [f"whatsapp:chat:{team}", "whatsapp:group"]
+
+
+def test_a_day_stored_without_push_names_is_written_again_and_nothing_is_fetched_again():
+    """What a row stored before the push name was kept costs: one more emit, no download."""
+    fake = chat_with(("P1", "image/jpeg", 3, None))
+    state, staging = {}, FakeStaging()
+    run(fake, state, staging)
+    assert len(fake.downloads) == 1 and "push" not in records(staging)["P1"]
+    fake.messages[f"false_{ANA}_P1"]["_data"] = {"pushName": "ana_l", "message": {}}
+    rows, counters = run(fake, state, staging)
+    assert [row["id"] for row in rows] == [DAY_ID] and len(fake.downloads) == 1
+    assert records(staging)["P1"]["push"] == "ana_l"
+    assert records(staging)["P1"]["media"]["state"] == "text"
+    assert "media_done" not in counters
+    assert run(fake, state, staging)[0] == []
+
+
 # --- what is stored, and what is tried again ---
 
 

@@ -29,6 +29,10 @@ Design
   ``whatsapp:chat:<chat id>`` and ``whatsapp:group`` or ``whatsapp:direct``, and the
   structure names the chat as the container of the row. ``messages`` holds the day's
   messages as facts (ids, times, sender ids, text), which is what the next run merges into.
+* **Names** are looked up when a row is rendered: the account's own, a contact's, else the
+  name the sender gave themselves on the message (the push name, the one name kept in
+  ``messages``: in a group it is all there is for a member who is no contact and whose
+  number WhatsApp hides). A mention (``@<number>`` in the text) is written by name.
 * **Memory accumulates; absence never deletes.** WAHA's store is not the truth about
   WhatsApp: a re-paired session starts empty, history arrives late with old timestamps, and
   clearing a chat on the phone deletes its stored rows. So a day's document is the union of
@@ -80,6 +84,7 @@ from cognee.tasks.ingestion.connectors.whatsapp_ids import (
     chat_kind,
     display_name,
     is_lid,
+    known_name,
     mentions_lid,
     message_key,
     normalize_jid,
@@ -137,6 +142,17 @@ _SESSION = re.compile(r"[A-Za-z0-9_-]{1,54}")
 # dlt keeps such a name unchanged as the table name, which the source reads back.
 _RESOURCE = re.compile(r"[a-z][a-z0-9_]{0,62}")
 _COMMAND = re.compile(rf"{re.escape(COMMAND_PREFIX)}(?:\s|$)", re.IGNORECASE)
+# How WhatsApp writes a mention into a message's text: ``@`` and the user part of the id.
+_MENTION = re.compile(r"@(\d+)")
+# WhatsApp wraps what a message says in these (a disappearing message, a view-once one, a
+# document with a caption).
+_WRAPPERS = (
+    "ephemeralMessage",
+    "viewOnceMessage",
+    "viewOnceMessageV2",
+    "viewOnceMessageV2Extension",
+    "documentWithCaptionMessage",
+)
 
 SESSION_ROUTE = "/api/sessions/{session}"
 MESSAGES_ROUTE = "/api/{session}/chats/all/messages"
@@ -161,6 +177,10 @@ class MessageRecord(_RecordBase, total=False):
     files: list[str]
     reply: ReplyRecord
     media: MediaRecord
+    # The name the sender gave themselves, as it was when the message was sent.
+    push: str
+    # The ids the text mentions, as WhatsApp wrote them (``@<user part>`` in the text).
+    mentions: list[str]
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +428,77 @@ def _attachment(message: dict[str, Any]) -> list[str]:
 # Pure steps: a message's facts, a day's merge, a row. No I/O and no state, so each is
 # tested on its own; the walker below only reads, buffers and yields.
 # ---------------------------------------------------------------------------
+def raw_content(message: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """What the engine keeps of a message beyond WAHA's own fields: WhatsApp's content
+    object, out of its wrappers, and the sender's push name. ``({}, "")`` without them.
+
+    WAHA hands the engine's message on as ``_data``. NOWEB's is the Baileys message
+    (``message``, ``pushName``; seen on a paired account), GOWS's the whatsmeow one
+    (``Message``, ``Info.PushName``; read from WAHA's code).
+    """
+    data = message.get("_data")
+    if not isinstance(data, dict):
+        return {}, ""
+    info = data.get("Info")
+    push = info.get("PushName") if isinstance(info, dict) else data.get("pushName")
+    content = data.get("Message") if isinstance(info, dict) else data.get("message")
+    while isinstance(content, dict):
+        inner = next(
+            (
+                content[wrapper].get("message")
+                for wrapper in _WRAPPERS
+                if isinstance(content.get(wrapper), dict)
+            ),
+            None,
+        )
+        if not isinstance(inner, dict):
+            break
+        content = inner
+    return (
+        content if isinstance(content, dict) else {},
+        push.strip() if isinstance(push, str) else "",
+    )
+
+
+def _context(content: Mapping[str, Any]) -> dict[str, Any]:
+    """WhatsApp's context of a message (whom it mentions), which sits inside the one part
+    of the content that says something (``extendedTextMessage``, ``imageMessage``, ...)."""
+    for part in content.values():
+        if isinstance(part, dict) and isinstance(part.get("contextInfo"), dict):
+            return part["contextInfo"]
+    return {}
+
+
+def mentioned(context: Mapping[str, Any], text: str) -> list[str]:
+    """The ids ``text`` mentions: the ones WhatsApp lists for the message (``mentionedJid``;
+    GOWS spells it ``mentionedJID``) whose ``@<user part>`` is in the text."""
+    listed = context.get("mentionedJid") or context.get("mentionedJID")
+    if not isinstance(listed, list):
+        return []
+    written = set(_MENTION.findall(text))
+    jids = (normalize_jid(jid) for jid in listed)
+    return list(dict.fromkeys(jid for jid in jids if jid.partition("@")[0] in written))
+
+
+def with_mentions(text: str, mentions: Iterable[str], known_name: Callable[[str], str]) -> str:
+    """``text`` with each mention written by name: ``@12025550101`` becomes ``@Ana Lee``.
+    Only the ids in ``mentions`` are touched, so a number someone typed stays, and so does
+    a mention of someone ``known_name`` has no name for."""
+    by_user = {jid.partition("@")[0]: jid for jid in mentions}
+
+    def named(match: re.Match[str]) -> str:
+        jid = by_user.get(match.group(1))
+        name = known_name(jid) if jid else ""
+        return f"@{name}" if name else match.group(0)
+
+    return _MENTION.sub(named, text) if by_user else text
+
+
+def push_names(records: Iterable[MessageRecord]) -> dict[str, str]:
+    """``sender id -> push name`` out of a day's messages, oldest first: the newest wins."""
+    return {record["from"]: record["push"] for record in records if record.get("push")}
+
+
 def to_record(
     message: dict[str, Any],
     ts: int,
@@ -435,6 +526,13 @@ def to_record(
     else:
         sender = chat
     record: MessageRecord = {"id": key, "ts": ts, "from": sender, "me": from_me, "text": text}
+    content, push = raw_content(message)
+    # The account's own name comes from its session.
+    if push and not from_me:
+        record["push"] = push
+    mentions = mentioned(_context(content), text)
+    if mentions:
+        record["mentions"] = mentions
     if files:
         record["files"] = files
     media = media_record(message)
@@ -470,6 +568,10 @@ def canonical_record(record: MessageRecord, resolve: Resolve) -> MessageRecord:
 
 def _same(jid: Jid) -> Jid:
     return jid
+
+
+def _no_name(jid: str) -> str:
+    return ""
 
 
 def merge_day(
@@ -514,12 +616,17 @@ def render_row(
     *,
     name_of: Callable[[str], str],
     chat_name: str,
+    known_name: Callable[[str], str] = _no_name,
 ) -> dict[str, Any]:
     """The document of one chat-day from its messages, oldest first. ``name_of`` turns a
-    sender id into the name a reader sees; ``records`` is not empty."""
+    sender id into the name a reader sees, ``known_name`` a mentioned id into its name or
+    ``""``; ``records`` is not empty."""
+
+    def said(record: MessageRecord) -> str:
+        return with_mentions(record["text"], record.get("mentions", ()), known_name)
 
     def block(record: MessageRecord) -> str:
-        lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {record['text']}".rstrip()]
+        lines = [f"[{_when(record['ts'])}] {name_of(record['from'])}: {said(record)}".rstrip()]
         reply = record.get("reply")
         if reply:
             quoted = f': "{reply["text"]}"' if reply.get("text") else ""
@@ -529,7 +636,7 @@ def render_row(
         return "\n".join(lines)
 
     first = records[0]
-    opening = first["text"] or f"Attached: {', '.join(first.get('files', []))}"
+    opening = said(first) or f"Attached: {', '.join(first.get('files', []))}"
     container = {"kind": "whatsapp_chat", "id": chat} | ({"name": chat_name} if chat_name else {})
     return {
         "id": row_id(chat, day),
@@ -838,17 +945,36 @@ class _Walker:
         """The messages taken out of ``chat``, under any of its ids."""
         return frozenset().union(*(self.excluded.get(a, ()) for a in self._known().aliases(chat)))
 
-    def _name(self, jid: str) -> str:
-        return display_name(
-            Jid(jid),
-            account_id=self.account_id,
-            own_name=self.own_name,
-            contacts=self.contacts or {},
-            lids=self._known(),
+    def _names(
+        self, records: Sequence[MessageRecord]
+    ) -> tuple[Callable[[str], str], Callable[[str], str]]:
+        """How a day's document names an id: the name a reader sees, and the known name or
+        ``""``. Both know the push names the day's messages carry."""
+        known: dict[str, Any] = {
+            "account_id": self.account_id,
+            "own_name": self.own_name,
+            "contacts": self.contacts or {},
+            "lids": self._known(),
+            "pushed": push_names(records),
+        }
+        return (
+            lambda jid: display_name(Jid(jid), **known),
+            lambda jid: known_name(Jid(jid), **known),
         )
 
-    def _chat_name(self, chat: Jid) -> str:
-        return self.groups.get(chat, "") if chat_kind(chat) == "group" else self._name(chat)
+    def _chat_name(self, chat: Jid, name_of: Callable[[str], str]) -> str:
+        return self.groups.get(chat, "") if chat_kind(chat) == "group" else name_of(chat)
+
+    def _render(self, chat: Jid, day: str, records: Sequence[MessageRecord]) -> dict[str, Any]:
+        name_of, known = self._names(records)
+        return render_row(
+            chat,
+            day,
+            records,
+            name_of=name_of,
+            chat_name=self._chat_name(chat, name_of),
+            known_name=known,
+        )
 
     # -- reading -------------------------------------------------------------
     def _take(self, message: dict[str, Any], ts: int, key: str) -> None:
@@ -864,6 +990,8 @@ class _Walker:
         if record is None:
             return
         self.buffer.setdefault((chat, _day(ts)), {})[key] = record
+        if any(is_lid(jid) for jid in record.get("mentions", ())):
+            self._directory()  # naming a person mentioned by LID needs their number
         if record.get("media"):
             self.sources[key] = (str(message.get("from")), str(message.get("id")))
 
@@ -925,7 +1053,7 @@ class _Walker:
         self._load_names()
         self.emitted.add(key)
         self.stats["emitted"] += 1
-        yield render_row(chat, day, records, name_of=self._name, chat_name=self._chat_name(chat))
+        yield self._render(chat, day, records)
 
     # -- attachments ---------------------------------------------------------
     def _count(self, counter: str) -> None:
@@ -1007,16 +1135,19 @@ class _Walker:
                 continue
             self._load_names()
             self.stats["emitted"] += 1
-            yield render_row(
-                chat, day, updated, name_of=self._name, chat_name=self._chat_name(chat)
-            )
+            yield self._render(chat, day, updated)
+            name_of, _ = self._names(updated)
             for record, text in files:
                 key = file_row_id(chat, record["id"])
                 if key not in self.emitted:
                     self.emitted.add(key)
                     self.stats["emitted"] += 1
                     yield render_file_row(
-                        chat, record, text, name_of=self._name, chat_name=self._chat_name(chat)
+                        chat,
+                        record,
+                        text,
+                        name_of=name_of,
+                        chat_name=self._chat_name(chat, name_of),
                     )
         self.held = []
         if cut:
